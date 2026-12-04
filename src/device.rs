@@ -56,6 +56,15 @@ fn is_gpu(d: &Dev) -> bool {
     matches!(d.kind, Kind::Gpu | Kind::IntegratedGpu)
 }
 
+/// Linux: a discrete Vulkan GPU. macOS: Apple silicon's Metal GPU, which ggml may report as integrated.
+fn auto_eligible(d: &Dev) -> bool {
+    if cfg!(target_os = "macos") {
+        is_gpu(d)
+    } else {
+        d.kind == Kind::Gpu && d.backend == "Vulkan"
+    }
+}
+
 fn not_found(devs: &[Dev], what: &str) -> String {
     let list: Vec<String> = devs
         .iter()
@@ -72,9 +81,7 @@ fn not_found(devs: &[Dev], what: &str) -> String {
 pub fn choose<'a>(devs: &'a [Dev], want: &Want) -> Result<Option<&'a Dev>, String> {
     match want {
         Want::Cpu => Ok(None),
-        Want::Auto => Ok(devs
-            .iter()
-            .find(|d| d.kind == Kind::Gpu && d.backend == "Vulkan")),
+        Want::Auto => Ok(devs.iter().find(|d| auto_eligible(d))),
         Want::Pci(id) => devs
             .iter()
             .filter(|d| is_gpu(d))
@@ -132,11 +139,22 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(target_os = "macos"))]
     fn auto_skips_integrated() {
         let d = fake();
         assert_eq!(choose(&d, &Want::Auto).unwrap().unwrap().index_in_backend, 1);
         let only_igpu = vec![d[0].clone(), d[3].clone()];
         assert!(choose(&only_igpu, &Want::Auto).unwrap().is_none());
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn auto_takes_the_metal_gpu_even_when_integrated() {
+        let metal_igpu = vec![dev(0, "Metal", "Apple M", None, Kind::IntegratedGpu), dev(-1, "CPU", "Some CPU", None, Kind::Cpu)];
+        assert_eq!(choose(&metal_igpu, &Want::Auto).unwrap().unwrap().index_in_backend, 0);
+        let metal_gpu = vec![dev(0, "Metal", "Apple M", None, Kind::Gpu)];
+        assert_eq!(choose(&metal_gpu, &Want::Auto).unwrap().unwrap().index_in_backend, 0);
+        assert!(choose(&[dev(-1, "CPU", "Some CPU", None, Kind::Cpu)], &Want::Auto).unwrap().is_none());
     }
 
     #[test]

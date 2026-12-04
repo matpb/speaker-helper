@@ -224,9 +224,34 @@ pub fn pieces_of(lines: &[Value]) -> Vec<Piece> {
     out
 }
 
-/// Libraries mapped into a running process.
+/// Libraries mapped into a running process: /proc/<pid>/maps on Linux, `lsof -p` on macOS.
+#[cfg(target_os = "linux")]
 pub fn maps_of(pid: u32) -> String {
     std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap_or_default()
+}
+
+#[cfg(target_os = "macos")]
+pub fn maps_of(pid: u32) -> String {
+    let out = Command::new("lsof").args(["-n", "-P", "-p", &pid.to_string()]).output().expect("run lsof");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// The meeting WAV files of SH_AMI_DIR, narrowed to the ids of SH_MEETINGS (comma separated) when set;
+/// the full set must hold 16 meetings.
+pub fn meetings(dir: &Path) -> Vec<PathBuf> {
+    let all = wav_list(dir);
+    match std::env::var("SH_MEETINGS").ok().filter(|v| !v.trim().is_empty()) {
+        None => {
+            assert_eq!(all.len(), 16, "expected 16 meetings in SH_AMI_DIR");
+            all
+        }
+        Some(list) => {
+            let ids: Vec<&str> = list.split(',').map(str::trim).collect();
+            let picked: Vec<PathBuf> = all.into_iter().filter(|p| ids.contains(&stem(p).as_str())).collect();
+            assert_eq!(picked.len(), ids.len(), "SH_MEETINGS names {ids:?}, found {} in SH_AMI_DIR", picked.len());
+            picked
+        }
+    }
 }
 
 pub fn has_lib(maps: &str, name: &str) -> bool {

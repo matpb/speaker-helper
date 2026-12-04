@@ -69,6 +69,7 @@ fn lease_expires_without_frames() {
     assert!(total < Duration::from_secs(4), "exit took {total:?}");
 }
 
+#[cfg(target_os = "linux")]
 fn gone(pid: i32) -> bool {
     match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
         Err(_) => true,
@@ -76,15 +77,20 @@ fn gone(pid: i32) -> bool {
     }
 }
 
-#[test]
-fn helper_dies_when_its_parent_is_killed() {
-    let Some(m) = need("SH_MODEL") else { return };
+#[cfg(target_os = "macos")]
+fn gone(pid: i32) -> bool {
+    let out = Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).output().expect("run ps");
+    let stat = String::from_utf8_lossy(&out.stdout);
+    stat.trim().is_empty() || stat.trim().starts_with('Z')
+}
+
+fn spawn_helper_in_shell(m: &std::path::Path) -> (std::process::Child, std::process::ChildStdin, i32) {
     let helper = format!(
         "{BIN} --protocol 1 --diar-model {} --preset streaming --device auto --lease-secs 0 --embeddings false <&0 2>/dev/null & echo $!; wait",
         m.display()
     );
     let mut sh = Command::new("sh").args(["-c", &helper]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
-    let _keep_stdin_open = sh.stdin.take();
+    let keep_stdin_open = sh.stdin.take().unwrap();
     let mut out = BufReader::new(sh.stdout.take().unwrap());
     let mut first = String::new();
     out.read_line(&mut first).unwrap();
@@ -93,6 +99,15 @@ fn helper_dies_when_its_parent_is_killed() {
     out.read_line(&mut hello).unwrap();
     assert!(hello.contains("\"type\":\"hello\""), "hello line, got {hello:?}");
     assert!(!gone(pid), "helper should be running");
+    std::mem::forget(out);
+    (sh, keep_stdin_open, pid)
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn helper_dies_when_its_parent_is_killed() {
+    let Some(m) = need("SH_MODEL") else { return };
+    let (mut sh, _keep_stdin_open, pid) = spawn_helper_in_shell(&m);
     let t0 = Instant::now();
     sh.kill().unwrap();
     let _ = sh.wait();
@@ -103,4 +118,25 @@ fn helper_dies_when_its_parent_is_killed() {
     let secs = t0.elapsed().as_secs_f64();
     println!("PDEATHSIG kill_to_gone_secs={secs:.2}");
     assert!(gone(pid), "helper {pid} still alive 35 s after its parent was killed");
+}
+
+/// macOS has no PR_SET_PDEATHSIG: the lifetime is stdin EOF (spec 18.4). The parent dies, then its pipe closes.
+#[test]
+#[cfg(target_os = "macos")]
+fn orphaned_helper_ends_when_stdin_closes() {
+    let Some(m) = need("SH_MODEL") else { return };
+    let (mut sh, keep_stdin_open, pid) = spawn_helper_in_shell(&m);
+    sh.kill().unwrap();
+    let _ = sh.wait();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!gone(pid), "helper should outlive its parent while stdin stays open");
+    let t0 = Instant::now();
+    drop(keep_stdin_open);
+    let deadline = t0 + Duration::from_secs(5);
+    while !gone(pid) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let secs = t0.elapsed().as_secs_f64();
+    println!("STDIN_CLOSE close_to_gone_secs={secs:.2}");
+    assert!(gone(pid), "helper {pid} still alive 5 s after stdin closed");
 }

@@ -43,6 +43,11 @@ pub struct Extractor {
 
 unsafe impl Send for Extractor {}
 
+#[cfg(target_os = "macos")]
+const DYLIB_EXT: &str = "dylib";
+#[cfg(not(target_os = "macos"))]
+const DYLIB_EXT: &str = "so";
+
 fn dl_error() -> String {
     let e = unsafe { libc::dlerror() };
     if e.is_null() {
@@ -74,7 +79,7 @@ fn sym<T: Copy>(lib: *mut c_void, name: &str) -> Result<T, String> {
 
 /// The directory holding the shared libraries: `lib/` next to the executable.
 fn lib_dir() -> Result<PathBuf, String> {
-    let exe = std::fs::read_link("/proc/self/exe").map_err(|e| format!("cannot find the executable: {e}"))?;
+    let exe = std::env::current_exe().map_err(|e| format!("cannot find the executable: {e}"))?;
     Ok(exe.parent().map(|p| p.join("lib")).unwrap_or_else(|| PathBuf::from("lib")))
 }
 
@@ -82,8 +87,8 @@ impl Extractor {
     /// Loads ONNX Runtime and sherpa-onnx, then the TitaNet model, on CPU with one thread.
     pub fn load(model_path: &str) -> Result<Extractor, String> {
         let dir = lib_dir()?;
-        open(&dir.join("libonnxruntime.so").to_string_lossy())?;
-        let lib = open(&dir.join("libsherpa-onnx-c-api.so").to_string_lossy())?;
+        open(&dir.join(format!("libonnxruntime.{DYLIB_EXT}")).to_string_lossy())?;
+        let lib = open(&dir.join(format!("libsherpa-onnx-c-api.{DYLIB_EXT}")).to_string_lossy())?;
         let create: CreateFn = sym(lib, "SherpaOnnxCreateSpeakerEmbeddingExtractor")?;
         let api = Api {
             destroy: sym(lib, "SherpaOnnxDestroySpeakerEmbeddingExtractor")?,

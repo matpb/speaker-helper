@@ -33,7 +33,8 @@ fn emit(line: &str) {
 fn fail(code: &str, message: &str, exit: i32) -> ! {
     emit(&protocol::error_line(code, message));
     eprintln!("speaker-helper: {code}: {message}");
-    std::process::exit(exit);
+    // _exit skips static destructors: ggml's Metal device asserts at exit while a model is still loaded.
+    unsafe { libc::_exit(exit) }
 }
 
 struct Args {
@@ -122,16 +123,23 @@ fn parse_args(argv: Vec<String>, embed_cmd: bool) -> Args {
     a
 }
 
+/// Linux: die with the parent (PR_SET_PDEATHSIG), nice 19, SCHED_BATCH. Elsewhere only nice 19; stdin EOF ends the helper.
 fn set_up_process() {
     unsafe {
-        let ppid = libc::getppid();
-        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong, 0, 0, 0);
-        if libc::getppid() != ppid {
-            std::process::exit(0);
+        #[cfg(target_os = "linux")]
+        {
+            let ppid = libc::getppid();
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong, 0, 0, 0);
+            if libc::getppid() != ppid {
+                std::process::exit(0);
+            }
         }
         libc::setpriority(libc::PRIO_PROCESS, 0, 19);
-        let param = libc::sched_param { sched_priority: 0 };
-        libc::sched_setscheduler(0, libc::SCHED_BATCH, &param);
+        #[cfg(target_os = "linux")]
+        {
+            let param = libc::sched_param { sched_priority: 0 };
+            libc::sched_setscheduler(0, libc::SCHED_BATCH, &param);
+        }
     }
 }
 
@@ -185,6 +193,7 @@ fn free_mib(dev: ffi::BackendDev) -> u64 {
     (free / (1024 * 1024)) as u64
 }
 
+#[cfg(target_os = "linux")]
 fn rss_mib() -> u64 {
     std::fs::read_to_string("/proc/self/status")
         .ok()
@@ -195,6 +204,22 @@ fn rss_mib() -> u64 {
         })
         .map(|kb| kb / 1024)
         .unwrap_or(0)
+}
+
+/// Resident size from the Mach task info.
+#[cfg(target_os = "macos")]
+#[allow(deprecated)]
+fn rss_mib() -> u64 {
+    unsafe {
+        let mut info: libc::mach_task_basic_info = std::mem::zeroed();
+        let mut count = (std::mem::size_of::<libc::mach_task_basic_info>() / std::mem::size_of::<libc::integer_t>()) as libc::mach_msg_type_number_t;
+        let kr = libc::task_info(libc::mach_task_self(), libc::MACH_TASK_BASIC_INFO as libc::task_flavor_t, &mut info as *mut _ as libc::task_info_t, &mut count);
+        if kr == 0 {
+            info.resident_size / (1024 * 1024)
+        } else {
+            0
+        }
+    }
 }
 
 fn last_error() -> String {
