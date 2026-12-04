@@ -128,6 +128,179 @@ pub fn spawn_live(args: &[&str]) -> Live {
     Live { child, stdin, rx }
 }
 
+pub fn f32le(samples: &[f32]) -> Vec<u8> {
+    samples.iter().flat_map(|s| s.to_le_bytes()).collect()
+}
+
+/// The meeting WAV files of a directory, sorted by name.
+pub fn wav_list(dir: &Path) -> Vec<PathBuf> {
+    let mut wavs: Vec<PathBuf> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().map_or(false, |e| e == "wav"))
+        .collect();
+    wavs.sort();
+    wavs
+}
+
+pub fn stem(p: &Path) -> String {
+    p.file_stem().unwrap().to_str().unwrap().to_string()
+}
+
+#[derive(Clone, Debug)]
+pub struct Piece {
+    pub slot: u64,
+    pub start: f64,
+    pub end: f64,
+}
+
+/// Turns of a reference RTTM, per slot, sorted by start.
+pub fn rttm_turns(path: &Path) -> std::collections::BTreeMap<u64, Vec<(f64, f64)>> {
+    let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let mut map: std::collections::BTreeMap<u64, Vec<(f64, f64)>> = Default::default();
+    for line in text.lines().filter(|l| l.starts_with("SPEAKER")) {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        let start: f64 = f[3].parse().unwrap();
+        let dur: f64 = f[4].parse().unwrap();
+        let slot: u64 = f[7].trim_start_matches("speaker_").parse().unwrap();
+        map.entry(slot).or_default().push((start, start + dur));
+    }
+    for v in map.values_mut() {
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    }
+    map
+}
+
+/// Joins adjacent pieces of each slot into whole turns.
+pub fn join_pieces(pieces: &[Piece]) -> std::collections::BTreeMap<u64, Vec<(f64, f64)>> {
+    let mut map: std::collections::BTreeMap<u64, Vec<(f64, f64)>> = Default::default();
+    for p in pieces {
+        let v = map.entry(p.slot).or_default();
+        match v.last_mut() {
+            Some(last) if (last.1 - p.start).abs() < 1e-9 => last.1 = p.end,
+            _ => v.push((p.start, p.end)),
+        }
+    }
+    map
+}
+
+/// Largest boundary difference in seconds; panics when a slot's turn count differs.
+pub fn turn_diff(id: &str, got: &std::collections::BTreeMap<u64, Vec<(f64, f64)>>, want: &std::collections::BTreeMap<u64, Vec<(f64, f64)>>) -> (f64, usize) {
+    let slots: std::collections::BTreeSet<u64> = got.keys().chain(want.keys()).copied().collect();
+    let (mut worst, mut total) = (0.0f64, 0usize);
+    for slot in slots {
+        let g = got.get(&slot).cloned().unwrap_or_default();
+        let w = want.get(&slot).cloned().unwrap_or_default();
+        assert_eq!(g.len(), w.len(), "{id} slot {slot}: {} turns, reference has {}", g.len(), w.len());
+        total += g.len();
+        for (a, b) in g.iter().zip(&w) {
+            worst = worst.max((a.0 - b.0).abs()).max((a.1 - b.1).abs());
+        }
+    }
+    (worst, total)
+}
+
+pub fn cosine(a: &[f64], b: &[f64]) -> f64 {
+    let dot: f64 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+    let na: f64 = a.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let nb: f64 = b.iter().map(|x| x * x).sum::<f64>().sqrt();
+    dot / (na * nb)
+}
+
+pub fn vector_of(v: &Value) -> Vec<f64> {
+    v["vector"].as_array().expect("vector is a list").iter().map(|x| x.as_f64().expect("float")).collect()
+}
+
+/// The pieces of every step and final line, as (line index, received_secs, piece).
+pub fn pieces_of(lines: &[Value]) -> Vec<Piece> {
+    let mut out = Vec::new();
+    for v in lines {
+        if let Some(turns) = v["turns"].as_array() {
+            for t in turns {
+                out.push(Piece { slot: t["slot"].as_u64().unwrap(), start: t["start"].as_f64().unwrap(), end: t["end"].as_f64().unwrap() });
+            }
+        }
+    }
+    out
+}
+
+/// Libraries mapped into a running process.
+pub fn maps_of(pid: u32) -> String {
+    std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap_or_default()
+}
+
+pub fn has_lib(maps: &str, name: &str) -> bool {
+    maps.lines().any(|l| l.contains(name))
+}
+
+impl Live {
+    pub fn send_audio(&mut self, samples: &[f32]) {
+        let mut bytes = (samples.len() as u32).to_le_bytes().to_vec();
+        bytes.extend(f32le(samples));
+        let sin = self.stdin.as_mut().expect("stdin open");
+        sin.write_all(&bytes).expect("write frame");
+        sin.flush().unwrap();
+    }
+
+    pub fn send_control(&mut self, json: &str) {
+        let mut bytes = 0xFFFF_FFFFu32.to_le_bytes().to_vec();
+        bytes.extend((json.len() as u32).to_le_bytes());
+        bytes.extend(json.as_bytes());
+        let sin = self.stdin.as_mut().expect("stdin open");
+        sin.write_all(&bytes).expect("write control");
+        sin.flush().unwrap();
+    }
+
+    pub fn line(&mut self) -> Value {
+        let (_, l) = self.rx.recv_timeout(Duration::from_secs(120)).expect("a line within 120 s");
+        serde_json::from_str(&l).unwrap_or_else(|e| panic!("not JSON ({e}): {l}"))
+    }
+
+    /// Closes stdin and returns every remaining line, the last being `final`.
+    pub fn close(&mut self) -> Vec<Value> {
+        self.stdin = None;
+        let mut out = Vec::new();
+        while let Ok((_, l)) = self.rx.recv_timeout(Duration::from_secs(120)) {
+            out.push(serde_json::from_str(&l).expect("JSON line"));
+        }
+        let _ = self.child.wait();
+        out
+    }
+}
+
+/// Feeds `samples` in 10 s frames, waiting for each step before sending the next frame, like a host that
+/// answers each POST with the line of its frame. Returns every line, hello and final included.
+pub fn lockstep(args: &[&str], samples: &[f32]) -> Vec<Value> {
+    lockstep_paced(args, samples, 0)
+}
+
+/// Like `lockstep`, sleeping `pace_ms` after each step so the embedding thread can keep up.
+pub fn lockstep_paced(args: &[&str], samples: &[f32], pace_ms: u64) -> Vec<Value> {
+    let mut live = spawn_live(args);
+    let hello = live.line();
+    assert_eq!(hello["type"], "hello", "{hello}");
+    let mut lines = vec![hello];
+    for chunk in samples.chunks(FRAME) {
+        live.send_audio(chunk);
+        lines.push(live.line());
+        std::thread::sleep(Duration::from_millis(pace_ms));
+    }
+    lines.extend(live.close());
+    lines
+}
+
+/// Reference voiceprints as JSON, exported by scripts/export_reference.py when not there yet.
+pub fn ident_reference() -> Option<Value> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let json = env_path("SH_IDENT_JSON").unwrap_or_else(|| root.join("target/ref/ident.json"));
+    if !json.is_file() {
+        let (npz, py) = (need("SH_IDENT_NPZ")?, need("SH_REF_PYTHON")?);
+        let st = Command::new(py).arg(root.join("scripts/export_reference.py")).arg(npz).arg(&json).status().expect("run export_reference.py");
+        assert!(st.success(), "export_reference.py failed");
+    }
+    Some(serde_json::from_slice(&std::fs::read(&json).unwrap()).unwrap())
+}
+
 // ---- Port of MidMeeting's parse_line rules (hello, step, final, error). ----
 
 pub enum Line {

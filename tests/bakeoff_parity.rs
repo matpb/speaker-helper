@@ -2,42 +2,6 @@ mod common;
 use common::*;
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::path::Path;
-
-#[derive(Clone, Debug)]
-struct Piece {
-    slot: u64,
-    start: f64,
-    end: f64,
-}
-
-fn reference(path: &Path) -> BTreeMap<u64, Vec<(f64, f64)>> {
-    let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    let mut map: BTreeMap<u64, Vec<(f64, f64)>> = BTreeMap::new();
-    for line in text.lines().filter(|l| l.starts_with("SPEAKER")) {
-        let f: Vec<&str> = line.split_whitespace().collect();
-        let start: f64 = f[3].parse().unwrap();
-        let dur: f64 = f[4].parse().unwrap();
-        let slot: u64 = f[7].trim_start_matches("speaker_").parse().unwrap();
-        map.entry(slot).or_default().push((start, start + dur));
-    }
-    for v in map.values_mut() {
-        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    }
-    map
-}
-
-fn join(pieces: &[Piece]) -> BTreeMap<u64, Vec<(f64, f64)>> {
-    let mut map: BTreeMap<u64, Vec<(f64, f64)>> = BTreeMap::new();
-    for p in pieces {
-        let v = map.entry(p.slot).or_default();
-        match v.last_mut() {
-            Some(last) if (last.1 - p.start).abs() < 1e-9 => last.1 = p.end,
-            _ => v.push((p.start, p.end)),
-        }
-    }
-    map
-}
 
 #[test]
 fn all_meetings_match_the_bakeoff_run() {
@@ -84,8 +48,8 @@ fn all_meetings_match_the_bakeoff_run() {
             }
             assert!(v.get("voiceprints").is_none() && v.get("embeddings").is_none() || !matches!(v.get("voiceprints"), Some(Value::Object(_))));
         }
-        let got = join(&pieces);
-        let want = reference(&refs.join(format!("{id}.rttm")));
+        let got = join_pieces(&pieces);
+        let want = rttm_turns(&refs.join(format!("{id}.rttm")));
         let slots: std::collections::BTreeSet<u64> = got.keys().chain(want.keys()).copied().collect();
         let mut meeting_worst = 0.0f64;
         let mut total = 0usize;

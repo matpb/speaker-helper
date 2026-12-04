@@ -1,20 +1,26 @@
-//! speaker-helper: streaming speaker diarization over stdin/stdout, protocol 1.
+//! speaker-helper: speaker diarization and voiceprints over stdin/stdout, protocol 1.
 mod ffi;
 
 use speaker_helper::device::{self, Dev, Kind};
-use speaker_helper::protocol::{self, Frame, Hello, ProtoError};
-use speaker_helper::turns::{Pieces, Turn};
+use speaker_helper::embed::{self, Embedder};
+use speaker_helper::protocol::{self, Frame, Hello, ProtoError, Voiceprint};
+use speaker_helper::sherpa::Extractor;
+use speaker_helper::single::{Reached, Single, FRAME_SAMPLES, SAMPLE_RATE as SR};
+use speaker_helper::turns::{self, Pieces, Turn};
+use std::collections::VecDeque;
 use std::ffi::{CStr, CString};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 const NEED_STREAMING_MIB: u64 = 959;
+const NEED_BATCH_MIB: u64 = 600;
 const HEADROOM_MIB: u64 = 512;
 const ONSET: f32 = 0.5;
 const OFFSET: f32 = 0.5;
 const SAMPLE_RATE: i32 = 16_000;
-const PRESET_LIB: &str = "v3-streaming";
+const BLOCK_SAMPLES: usize = 160_000;
+const MAX_SLOTS: usize = 32;
 
 fn emit(line: &str) {
     let out = std::io::stdout();
@@ -39,9 +45,11 @@ struct Args {
     embeddings: bool,
     embed_model: Option<String>,
     lease_secs: u64,
+    input: Option<String>,
+    turns: Option<String>,
 }
 
-fn parse_args() -> Args {
+fn parse_args(argv: Vec<String>, embed_cmd: bool) -> Args {
     let mut a = Args {
         protocol: None,
         diar_model: None,
@@ -51,8 +59,10 @@ fn parse_args() -> Args {
         embeddings: false,
         embed_model: None,
         lease_secs: 30,
+        input: None,
+        turns: None,
     };
-    let mut it = std::env::args().skip(1);
+    let mut it = argv.into_iter();
     while let Some(flag) = it.next() {
         let mut value = |name: &str| -> String {
             it.next().unwrap_or_else(|| fail("usage", &format!("{name} needs a value"), 2))
@@ -61,25 +71,51 @@ fn parse_args() -> Args {
             v.parse::<u64>()
                 .unwrap_or_else(|_| fail("usage", &format!("{name} expects a whole number, got \"{v}\""), 2))
         };
+        let only_diarize = |name: &str| {
+            if embed_cmd {
+                fail("usage", &format!("unknown flag {name} for the embed command"), 2)
+            }
+        };
         match flag.as_str() {
             "--protocol" => a.protocol = Some(value("--protocol")),
-            "--diar-model" => a.diar_model = Some(value("--diar-model")),
-            "--preset" => a.preset = value("--preset"),
-            "--device" => a.device = value("--device"),
+            "--embed-model" => a.embed_model = Some(value("--embed-model")),
+            "--input" => a.input = Some(value("--input")),
+            "--turns" => {
+                if !embed_cmd {
+                    fail("usage", "unknown flag --turns", 2)
+                }
+                a.turns = Some(value("--turns"))
+            }
+            "--diar-model" => {
+                only_diarize("--diar-model");
+                a.diar_model = Some(value("--diar-model"))
+            }
+            "--preset" => {
+                only_diarize("--preset");
+                a.preset = value("--preset")
+            }
+            "--device" => {
+                only_diarize("--device");
+                a.device = value("--device")
+            }
             "--reserve-mib" => {
+                only_diarize("--reserve-mib");
                 let v = value("--reserve-mib");
                 a.reserve_mib = num("--reserve-mib", v)
             }
             "--lease-secs" => {
+                only_diarize("--lease-secs");
                 let v = value("--lease-secs");
                 a.lease_secs = num("--lease-secs", v)
             }
-            "--embeddings" => match value("--embeddings").as_str() {
-                "true" => a.embeddings = true,
-                "false" => a.embeddings = false,
-                v => fail("usage", &format!("--embeddings expects true or false, got \"{v}\""), 2),
-            },
-            "--embed-model" => a.embed_model = Some(value("--embed-model")),
+            "--embeddings" => {
+                only_diarize("--embeddings");
+                match value("--embeddings").as_str() {
+                    "true" => a.embeddings = true,
+                    "false" => a.embeddings = false,
+                    v => fail("usage", &format!("--embeddings expects true or false, got \"{v}\""), 2),
+                }
+            }
             other => fail("usage", &format!("unknown flag {other}"), 2),
         }
     }
@@ -230,66 +266,261 @@ impl Engine {
     }
 }
 
-fn main() {
-    set_up_process();
-    let args = parse_args();
+fn load_extractor(path: &str) -> Extractor {
+    Extractor::load(path).unwrap_or_else(|e| fail("embed_model_unavailable", &e, 4))
+}
 
-    match args.protocol.as_deref() {
-        None => fail("usage", "--protocol is required", 2),
-        Some("1") => {}
-        Some(v) => fail("version_mismatch", &format!("protocol \"{v}\" is not supported, this helper speaks protocol 1"), 2),
+fn check_embed_model(path: &str) {
+    if !std::path::Path::new(path).is_file() {
+        fail("embed_model_unavailable", &format!("voiceprint model file {path} does not exist"), 4);
     }
-    let Some(model_path) = args.diar_model.clone() else { fail("usage", "--diar-model is required", 2) };
-    match args.preset.as_str() {
-        "streaming" => {}
-        "offline" => fail("not_supported", "the offline preset is not supported in this build", 2),
-        other => fail("usage", &format!("--preset expects streaming or offline, got \"{other}\""), 2),
-    }
-    if args.embeddings || args.embed_model.is_some() {
-        fail("not_supported", "voiceprints are not supported in this build", 2);
+}
+
+/// Voiceprint state of a diarization run: the extractor thread, the switch and the vectors waiting for a line.
+struct Voices {
+    model: Option<String>,
+    embedder: Option<Embedder>,
+    on: bool,
+    pending: Vec<VecDeque<Voiceprint>>,
+}
+
+impl Voices {
+    fn new(model: Option<String>, n_slots: usize) -> Self {
+        Voices { model, embedder: None, on: false, pending: (0..n_slots).map(|_| VecDeque::new()).collect() }
     }
 
-    let devices = list_devices();
-    let want = device::parse_want(&args.device);
-    let just_devs: Vec<Dev> = devices.iter().map(|(d, _)| d.clone()).collect();
-    let chosen = match device::choose(&just_devs, &want) {
-        Ok(c) => c,
-        Err(msg) => fail("device_not_found", &msg, 2),
-    };
-    let Some(dev) = chosen else {
-        fail("not_supported", "streaming on CPU is too slow for live", 2)
-    };
-    let handle = devices
-        .iter()
-        .find(|(d, _)| d.index_in_backend == dev.index_in_backend)
-        .map(|(_, h)| *h)
-        .expect("chosen device is in the list");
-    let label = device::label(&want, Some(dev));
-
-    let free_before = free_mib(handle);
-    let need = NEED_STREAMING_MIB + args.reserve_mib + HEADROOM_MIB;
-    if free_before < need {
-        fail(
-            "no_capacity",
-            &format!(
-                "{} has {free_before} MiB free, needs {need} MiB ({NEED_STREAMING_MIB} for the model, {} reserved, {HEADROOM_MIB} headroom)",
-                dev.description.trim(),
-                args.reserve_mib
-            ),
-            3,
-        );
+    fn try_load(&mut self) -> Result<(), String> {
+        if self.embedder.is_none() {
+            let path = self.model.clone().expect("embed model is set");
+            self.embedder = Some(Embedder::start(Extractor::load(&path)?));
+        }
+        Ok(())
     }
-    if !std::path::Path::new(&model_path).is_file() {
+
+    fn ensure_loaded(&mut self) {
+        if let Err(e) = self.try_load() {
+            fail("embed_model_unavailable", &e, 4)
+        }
+    }
+
+    fn submit(&mut self, single: &Single, slot: usize, secs: usize) {
+        if let Some(e) = self.embedder.as_mut() {
+            e.submit(embed::Job { slot, kind: embed::Kind::Checkpoint(secs), audio: single.checkpoint_audio(slot, secs).to_vec() });
+        }
+    }
+
+    fn on_reached(&mut self, single: &Single, reached: &[Reached]) {
+        if self.on {
+            for r in reached {
+                self.submit(single, r.slot, r.secs);
+            }
+        }
+    }
+
+    /// A load failure leaves embeddings off and is returned for a warning; a later switch tries again.
+    fn switch_on(&mut self, single: &Single) -> Result<(), String> {
+        self.try_load()?;
+        if self.on {
+            return Ok(());
+        }
+        self.on = true;
+        if let Some(e) = self.embedder.as_mut() {
+            e.new_epoch();
+        }
+        for slot in 0..single.n_slots() {
+            if let Some((secs, _)) = single.largest_checkpoint(slot) {
+                self.submit(single, slot, secs);
+            }
+        }
+        Ok(())
+    }
+
+    fn switch_off(&mut self) {
+        self.on = false;
+        if let Some(e) = self.embedder.as_mut() {
+            e.new_epoch();
+        }
+        self.pending.iter_mut().for_each(VecDeque::clear);
+    }
+
+    /// Moves finished vectors to the per-slot queues, then takes at most one per slot for the next line.
+    fn next_line(&mut self) -> Vec<Voiceprint> {
+        if let Some(e) = self.embedder.as_mut() {
+            for d in e.drain() {
+                if self.on {
+                    if let Some(vector) = d.vector {
+                        self.pending[d.slot].push_back(Voiceprint { slot: d.slot, speech_secs: d.speech_secs, vector });
+                    }
+                }
+            }
+        }
+        self.pending.iter_mut().filter_map(VecDeque::pop_front).collect()
+    }
+
+    /// One pool vector per slot, waiting for the embedding thread. Checkpoints still pending are dropped.
+    fn pool_vectors(&mut self, single: &Single) -> Vec<Voiceprint> {
+        if !self.on {
+            return Vec::new();
+        }
+        let Some(e) = self.embedder.as_mut() else { return Vec::new() };
+        e.new_epoch();
+        for slot in 0..single.n_slots() {
+            if let Some(audio) = single.pool(slot) {
+                e.submit(embed::Job { slot, kind: embed::Kind::Pool, audio });
+            }
+        }
+        let mut out: Vec<Voiceprint> = e
+            .wait_all()
+            .into_iter()
+            .filter_map(|d| d.vector.map(|vector| Voiceprint { slot: d.slot, speech_secs: d.speech_secs, vector }))
+            .collect();
+        out.sort_by_key(|v| v.slot);
+        out
+    }
+}
+
+/// Reads raw f32le from `input` in blocks of 160,000 samples; calls `each` for every block.
+fn read_blocks(input: &mut dyn Read, mut each: impl FnMut(&[f32])) {
+    let mut bytes = vec![0u8; BLOCK_SAMPLES * 4];
+    loop {
+        let mut got = 0;
+        while got < bytes.len() {
+            match input.read(&mut bytes[got..]) {
+                Ok(0) => break,
+                Ok(n) => got += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => fail("protocol", &format!("cannot read the audio: {e}"), 2),
+            }
+        }
+        if got == 0 {
+            return;
+        }
+        if got % 4 != 0 {
+            fail("protocol", "the audio is not a whole number of f32 samples", 2);
+        }
+        let samples: Vec<f32> = bytes[..got].chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        each(&samples);
+        if got < bytes.len() {
+            return;
+        }
+    }
+}
+
+fn open_input(path: &Option<String>) -> Box<dyn Read> {
+    match path {
+        Some(p) => match std::fs::File::open(p) {
+            Ok(f) => Box::new(f),
+            Err(e) => fail("usage", &format!("cannot open --input {p}: {e}"), 2),
+        },
+        None => Box::new(std::io::stdin()),
+    }
+}
+
+/// Seconds-per-frame check: the single-talker rules count 10 ms frames.
+fn check_frame_rate(spf: f64) {
+    if (spf - FRAME_SAMPLES as f64 / SR as f64).abs() > 1e-9 {
+        fail("runtime", &format!("the model reports {spf} s per frame, the voiceprint rules need 0.01"), 1);
+    }
+}
+
+fn parse_turns_file(path: &str) -> Vec<(u64, f64, f64)> {
+    let text = std::fs::read_to_string(path).unwrap_or_else(|e| fail("usage", &format!("cannot read --turns {path}: {e}"), 2));
+    let value: serde_json::Value =
+        serde_json::from_str(&text).unwrap_or_else(|e| fail("usage", &format!("--turns is not JSON: {e}"), 2));
+    let Some(list) = value.as_array() else { fail("usage", "--turns must be a JSON list of {slot,start,end}", 2) };
+    list.iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let bad = || fail("usage", &format!("--turns item {i} is not {{slot,start,end}} with a whole slot and times in seconds"), 2);
+            let Some(obj) = t.as_object() else { bad() };
+            let slot = obj.get("slot").and_then(|v| v.as_u64()).unwrap_or_else(|| bad());
+            let start = obj.get("start").and_then(|v| v.as_f64()).filter(|v| v.is_finite() && *v >= 0.0).unwrap_or_else(|| bad());
+            let end = obj.get("end").and_then(|v| v.as_f64()).filter(|v| v.is_finite() && *v >= start).unwrap_or_else(|| bad());
+            (slot, start, end)
+        })
+        .collect()
+}
+
+/// `speaker-helper embed`: voiceprints for turns that are already known.
+fn run_embed(args: Args) -> ! {
+    let Some(turns_path) = args.turns.clone() else { fail("usage", "--turns is required", 2) };
+    let Some(model) = args.embed_model.clone() else { fail("usage", "--embed-model is required", 2) };
+    let list = parse_turns_file(&turns_path);
+    check_embed_model(&model);
+    let t0 = Instant::now();
+    let extractor = load_extractor(&model);
+    let load_secs = t0.elapsed().as_secs_f64();
+    emit(&protocol::hello_line(&Hello {
+        preset: "embed",
+        device: "cpu",
+        device_id: None,
+        load_secs,
+        vram_mib: 0,
+        rss_mib: rss_mib(),
+        embeddings: true,
+    }));
+
+    let mut slots: Vec<u64> = list.iter().map(|t| t.0).collect();
+    slots.sort_unstable();
+    slots.dedup();
+    if slots.len() > MAX_SLOTS {
+        fail("usage", &format!("--turns names {} slots, at most {MAX_SLOTS} are supported", slots.len()), 2);
+    }
+    let mut x: Vec<f32> = Vec::new();
+    read_blocks(&mut open_input(&args.input), |b| x.extend_from_slice(b));
+    let n_frames = x.len().div_ceil(FRAME_SAMPLES);
+    let mut counts: Vec<Vec<i32>> = vec![vec![0; n_frames + 1]; slots.len()];
+    for &(slot, start, end) in &list {
+        let k = slots.binary_search(&slot).expect("slot is listed");
+        let frame = |t: f64| ((t / 0.01).round_ties_even().max(0.0) as usize).min(n_frames);
+        let (i0, i1) = (frame(start), frame(end));
+        if i1 > i0 {
+            counts[k][i0] += 1;
+            counts[k][i1] -= 1;
+        }
+    }
+    let mut masks = vec![0u32; n_frames];
+    for (k, diff) in counts.iter().enumerate() {
+        let mut run = 0;
+        for (f, d) in diff.iter().take(n_frames).enumerate() {
+            run += d;
+            if run > 0 {
+                masks[f] |= 1 << k;
+            }
+        }
+    }
+    let mut single = Single::new(slots.len());
+    single.feed_audio(&x);
+    single.feed_frames(0, &masks);
+    single.finish();
+    let mut items = Vec::new();
+    for (k, slot) in slots.iter().enumerate() {
+        if let Some(audio) = single.pool(k) {
+            if let Some(vector) = extractor.embed(&audio) {
+                items.push(Voiceprint { slot: *slot as usize, speech_secs: audio.len() as f64 / SR as f64, vector });
+            }
+        }
+    }
+    emit(&protocol::result_line(None, None, None, &protocol::voiceprints_member(&items)));
+    std::process::exit(0);
+}
+
+struct Opened {
+    engine: Engine,
+    n_spk: usize,
+    spf: f64,
+}
+
+fn open_engine(model_path: &str, gpu: i32, preset: &str) -> Opened {
+    if !std::path::Path::new(model_path).is_file() {
         fail("model_unavailable", &format!("model file {model_path} does not exist"), 4);
     }
-
-    let t0 = Instant::now();
-    let c_path = CString::new(model_path.clone()).unwrap_or_else(|_| fail("usage", "--diar-model contains a NUL byte", 2));
-    let c_preset = CString::new(PRESET_LIB).unwrap();
+    let c_path = CString::new(model_path).unwrap_or_else(|_| fail("usage", "--diar-model contains a NUL byte", 2));
+    let c_preset = CString::new(preset).unwrap();
     let cfg = ffi::ModelConfig {
         size: std::mem::size_of::<ffi::ModelConfig>(),
         model_path: c_path.as_ptr(),
-        gpu: dev.index_in_backend,
+        gpu,
         preset: c_preset.as_ptr(),
         chunk_frames: 0,
         right_context_frames: 0,
@@ -310,17 +541,107 @@ fn main() {
         fail("runtime", &format!("cannot open a stream: {}", last_error()), 1);
     }
     engine.stream = stream;
+    Opened { engine, n_spk, spf }
+}
+
+fn sort_turns(turns: &mut [Turn]) {
+    turns.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap_or(std::cmp::Ordering::Equal).then(a.slot.cmp(&b.slot)));
+}
+
+fn main() {
+    set_up_process();
+    let mut argv: Vec<String> = std::env::args().skip(1).collect();
+    let embed_cmd = argv.first().map(String::as_str) == Some("embed");
+    if embed_cmd {
+        argv.remove(0);
+    }
+    let args = parse_args(argv, embed_cmd);
+
+    match args.protocol.as_deref() {
+        None => fail("usage", "--protocol is required", 2),
+        Some("1") => {}
+        Some(v) => fail("version_mismatch", &format!("protocol \"{v}\" is not supported, this helper speaks protocol 1"), 2),
+    }
+    if embed_cmd {
+        run_embed(args);
+    }
+    let Some(model_path) = args.diar_model.clone() else { fail("usage", "--diar-model is required", 2) };
+    let batch = match args.preset.as_str() {
+        "streaming" => false,
+        "offline" => true,
+        other => fail("usage", &format!("--preset expects streaming or offline, got \"{other}\""), 2),
+    };
+    if args.embeddings && args.embed_model.is_none() {
+        fail("usage", "--embeddings true needs --embed-model", 2);
+    }
+    if !batch && args.input.is_some() {
+        fail("usage", "--input is only for --preset offline", 2);
+    }
+    if let Some(m) = &args.embed_model {
+        check_embed_model(m);
+    }
+
+    let devices = list_devices();
+    let want = device::parse_want(&args.device);
+    let just_devs: Vec<Dev> = devices.iter().map(|(d, _)| d.clone()).collect();
+    let chosen = match device::choose(&just_devs, &want) {
+        Ok(c) => c,
+        Err(msg) => fail("device_not_found", &msg, 2),
+    };
+    if chosen.is_none() && !batch {
+        fail("not_supported", "streaming on CPU is too slow for live", 2)
+    }
+    let handle = chosen.and_then(|dev| devices.iter().find(|(d, _)| d.index_in_backend == dev.index_in_backend).map(|(_, h)| *h));
+    let label = device::label(&want, chosen);
+
+    let need_model = if batch { NEED_BATCH_MIB } else { NEED_STREAMING_MIB };
+    let free_before = handle.map(free_mib).unwrap_or(0);
+    if let (Some(dev), Some(_)) = (chosen, handle) {
+        let need = need_model + args.reserve_mib + HEADROOM_MIB;
+        if free_before < need {
+            fail(
+                "no_capacity",
+                &format!(
+                    "{} has {free_before} MiB free, needs {need} MiB ({need_model} for the model, {} reserved, {HEADROOM_MIB} headroom)",
+                    dev.description.trim(),
+                    args.reserve_mib
+                ),
+                3,
+            );
+        }
+    }
+
+    let t0 = Instant::now();
+    let gpu = chosen.map(|d| d.index_in_backend).unwrap_or(-1);
+    let Opened { mut engine, n_spk, spf } = open_engine(&model_path, gpu, if batch { "v3-offline" } else { "v3-streaming" });
+    if args.embed_model.is_some() {
+        check_frame_rate(spf);
+        if n_spk > MAX_SLOTS {
+            fail("runtime", &format!("the model has {n_spk} speaker slots, at most {MAX_SLOTS} are supported with voiceprints"), 1);
+        }
+    }
+    let mut voices = Voices::new(args.embed_model.clone(), n_spk);
+    if args.embeddings {
+        voices.ensure_loaded();
+        voices.on = true;
+    }
     let load_secs = t0.elapsed().as_secs_f64();
-    let vram = free_before.saturating_sub(free_mib(handle));
+    let vram = handle.map(|h| free_before.saturating_sub(free_mib(h))).unwrap_or(0);
     emit(&protocol::hello_line(&Hello {
-        preset: "streaming",
+        preset: if batch { "offline" } else { "streaming" },
         device: &label,
-        device_id: dev.device_id.as_deref(),
+        device_id: chosen.and_then(|d| d.device_id.as_deref()),
         load_secs,
         vram_mib: vram,
         rss_mib: rss_mib(),
-        embeddings: false,
+        embeddings: args.embeddings,
     }));
+    let mut single = args.embed_model.as_ref().map(|_| Single::new(n_spk));
+    let mut pieces = Pieces::new(n_spk, ONSET, OFFSET, spf);
+
+    if batch {
+        run_batch(&args, engine, &mut pieces, &mut single, &mut voices);
+    }
 
     let (tx, rx) = mpsc::sync_channel::<Result<Frame, ProtoError>>(4);
     std::thread::spawn(move || {
@@ -335,7 +656,6 @@ fn main() {
         }
     });
 
-    let mut pieces = Pieces::new(n_spk, ONSET, OFFSET, spf);
     let mut total_samples: u64 = 0;
     let received = |n: u64| n as f64 / SAMPLE_RATE as f64;
     loop {
@@ -349,10 +669,40 @@ fn main() {
                 engine.push(&samples);
                 total_samples += samples.len() as u64;
                 let (first, probs) = engine.collect();
-                let turns: Vec<Turn> = pieces.push(first, &probs);
-                emit(&protocol::turns_line("step", received(total_samples), &turns, ""));
+                let (turns, masks) = pieces.push_masks(first, &probs);
+                if let Some(s) = single.as_mut() {
+                    s.feed_audio(&samples);
+                    let reached = s.feed_frames(first, &masks);
+                    voices.on_reached(s, &reached);
+                }
+                let extra = protocol::voiceprints_member(&voices.next_line());
+                emit(&protocol::turns_line("step", received(total_samples), &turns, &extra));
             }
-            Ok(Ok(Frame::Control(_))) => emit(&protocol::control_reply_line(received(total_samples))),
+            Ok(Ok(Frame::Control(v))) => {
+                let want_on = v.get("embeddings").and_then(|b| b.as_bool()).unwrap_or(false);
+                match single.as_ref() {
+                    None => emit(&protocol::control_reply_line(received(total_samples))),
+                    Some(s) => {
+                        let mut state = want_on;
+                        let mut warning = false;
+                        if want_on {
+                            if let Err(e) = voices.switch_on(s) {
+                                eprintln!("speaker-helper: voiceprint model unavailable: {e}");
+                                state = false;
+                                warning = true;
+                            }
+                        } else {
+                            voices.switch_off();
+                        }
+                        let mut line = protocol::control_state_line(received(total_samples), state);
+                        if warning {
+                            line.pop();
+                            line.push_str(",\"warning\":\"voiceprint_model_unavailable\"}");
+                        }
+                        emit(&line);
+                    }
+                }
+            }
             Ok(Err(e)) => {
                 drop(engine);
                 fail("protocol", &e.message(), 2)
@@ -362,10 +712,58 @@ fn main() {
     }
     engine.finish();
     let (first, probs) = engine.collect();
-    let mut turns = pieces.push(first, &probs);
+    let (mut turns, masks) = pieces.push_masks(first, &probs);
     turns.extend(pieces.finish(engine.stored));
-    turns.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap_or(std::cmp::Ordering::Equal).then(a.slot.cmp(&b.slot)));
-    emit(&protocol::turns_line("final", received(total_samples), &turns, ""));
+    sort_turns(&mut turns);
+    let mut extra = String::new();
+    if let Some(s) = single.as_mut() {
+        s.feed_frames(first, &masks);
+        s.finish();
+        extra = protocol::voiceprints_member(&voices.pool_vectors(s));
+    }
+    emit(&protocol::turns_line("final", received(total_samples), &turns, &extra));
+    drop(engine);
+    std::process::exit(0);
+}
+
+/// Offline preset: all audio, then one `result` line. Never returns.
+fn run_batch(args: &Args, mut engine: Engine, pieces: &mut Pieces, single: &mut Option<Single>, voices: &mut Voices) -> ! {
+    let mut all: Vec<Turn> = Vec::new();
+    let mut total: u64 = 0;
+    let keep_audio = args.embeddings;
+    read_blocks(&mut open_input(&args.input), |samples| {
+        engine.push(samples);
+        total += samples.len() as u64;
+        let (first, probs) = engine.collect();
+        let (t, masks) = pieces.push_masks(first, &probs);
+        all.extend(t);
+        if keep_audio {
+            if let Some(s) = single.as_mut() {
+                s.feed_audio(samples);
+                s.feed_frames(first, &masks);
+            }
+        }
+    });
+    if total > 0 {
+        engine.finish();
+        let (first, probs) = engine.collect();
+        let (t, masks) = pieces.push_masks(first, &probs);
+        all.extend(t);
+        all.extend(pieces.finish(engine.stored));
+        if keep_audio {
+            if let Some(s) = single.as_mut() {
+                s.feed_frames(first, &masks);
+                s.finish();
+            }
+        }
+    }
+    let joined = turns::join(&all);
+    let speakers = joined.iter().map(|t| t.slot).collect::<std::collections::BTreeSet<_>>().len();
+    let extra = match single.as_ref() {
+        Some(s) if keep_audio => protocol::voiceprints_member(&voices.pool_vectors(s)),
+        _ => String::new(),
+    };
+    emit(&protocol::result_line(Some(total as f64 / SAMPLE_RATE as f64), Some(speakers), Some(&joined), &extra));
     drop(engine);
     std::process::exit(0);
 }

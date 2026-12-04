@@ -47,10 +47,101 @@ fn device_that_matches_nothing() {
 }
 
 #[test]
-fn not_supported_in_this_milestone() {
-    expect(&["--protocol", "1", "--diar-model", NOMODEL, "--preset", "offline"], vec![], 2, "not_supported");
-    expect(&["--protocol", "1", "--diar-model", NOMODEL, "--embeddings", "true"], vec![], 2, "not_supported");
-    expect(&["--protocol", "1", "--diar-model", NOMODEL, "--embed-model", "x.onnx"], vec![], 2, "not_supported");
+fn offline_preset_with_a_missing_model_exits_four() {
+    let r = expect(&["--protocol", "1", "--diar-model", NOMODEL, "--preset", "offline"], vec![], 4, "model_unavailable");
+    assert_eq!(r.lines.len(), 1);
+    expect(&["--protocol", "1", "--diar-model", NOMODEL, "--preset", "offline", "--device", "cpu"], vec![], 4, "model_unavailable");
+}
+
+#[test]
+fn offline_admission_refused_exits_three() {
+    if !has_gpu() {
+        println!("skipped: no discrete GPU");
+        return;
+    }
+    let r = expect(&["--protocol", "1", "--diar-model", NOMODEL, "--preset", "offline", "--reserve-mib", "100000000"], vec![], 3, "no_capacity");
+    assert!(r.lines[0].contains("600 for the model"), "{:?}", r.lines);
+}
+
+#[test]
+fn embeddings_without_a_voiceprint_model_is_a_usage_error() {
+    let r = expect(&["--protocol", "1", "--diar-model", NOMODEL, "--embeddings", "true"], vec![], 2, "usage");
+    assert_eq!(r.lines.len(), 1);
+}
+
+#[test]
+fn missing_voiceprint_model_exits_four_even_with_embeddings_off() {
+    let r = expect(&["--protocol", "1", "--diar-model", NOMODEL, "--embed-model", "/nonexistent/titanet.onnx"], vec![], 4, "embed_model_unavailable");
+    assert_eq!(r.lines.len(), 1);
+    expect(&["--protocol", "1", "--diar-model", NOMODEL, "--embed-model", "/nonexistent/titanet.onnx", "--embeddings", "true"], vec![], 4, "embed_model_unavailable");
+}
+
+#[test]
+fn unloadable_voiceprint_model_exits_four() {
+    let Some(m) = need("SH_MODEL") else { return };
+    let path = std::env::temp_dir().join(format!("sh-junk-{}.onnx", std::process::id()));
+    std::fs::write(&path, b"this is not an onnx file").unwrap();
+    let mut args = base_args(m.to_str().unwrap());
+    let n = args.iter().position(|a| *a == "--embeddings").unwrap();
+    args[n + 1] = "true";
+    args.extend(["--embed-model", path.to_str().unwrap()]);
+    let r = expect(&args, vec![], 4, "embed_model_unavailable");
+    assert_eq!(r.lines.len(), 1, "no hello before the load: {:?}", r.lines);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn flags_of_the_other_mode_are_refused() {
+    expect(&["--protocol", "1", "--diar-model", NOMODEL, "--turns", "t.json"], vec![], 2, "usage");
+    expect(&["--protocol", "1", "--diar-model", NOMODEL, "--input", "a.f32"], vec![], 2, "usage");
+    expect(&["embed", "--protocol", "1", "--embed-model", NOMODEL, "--turns", "t.json", "--device", "cpu"], vec![], 2, "usage");
+}
+
+fn embed_with_turns(content: &[u8], model: &str) -> Run {
+    let path = std::env::temp_dir().join(format!("sh-turns-{}-{}.json", std::process::id(), content.len()));
+    std::fs::write(&path, content).unwrap();
+    let r = run(&["embed", "--protocol", "1", "--embed-model", model, "--turns", path.to_str().unwrap()], vec![]);
+    let _ = std::fs::remove_file(path);
+    r
+}
+
+#[test]
+fn embed_command_rejects_bad_turns_files() {
+    for bad in [
+        &b"not json"[..],
+        &br#"{"slot":0,"start":0,"end":1}"#[..],
+        &br#"[{"slot":0,"start":0}]"#[..],
+        &br#"[{"slot":"a","start":0,"end":1}]"#[..],
+        &br#"[{"slot":0,"start":2,"end":1}]"#[..],
+        &br#"[{"slot":-1,"start":0,"end":1}]"#[..],
+        &br#"[3]"#[..],
+    ] {
+        let r = embed_with_turns(bad, "/nonexistent/titanet.onnx");
+        assert_eq!(r.code, Some(2), "{}: {:?}", String::from_utf8_lossy(bad), r.lines);
+        assert_eq!(r.last_error_code().as_deref(), Some("usage"));
+        assert_eq!(r.lines.len(), 1);
+    }
+    let r = run(&["embed", "--protocol", "1", "--embed-model", "/nonexistent/titanet.onnx", "--turns", "/nonexistent/turns.json"], vec![]);
+    assert_eq!((r.code, r.last_error_code().as_deref()), (Some(2), Some("usage")));
+}
+
+#[test]
+fn embed_command_with_a_missing_or_unloadable_model_exits_four() {
+    let r = embed_with_turns(b"[]", "/nonexistent/titanet.onnx");
+    assert_eq!((r.code, r.last_error_code().as_deref()), (Some(4), Some("embed_model_unavailable")));
+    assert_eq!(r.lines.len(), 1);
+    let path = std::env::temp_dir().join(format!("sh-junk-embed-{}.onnx", std::process::id()));
+    std::fs::write(&path, b"this is not an onnx file").unwrap();
+    let r = embed_with_turns(b"[]", path.to_str().unwrap());
+    assert_eq!((r.code, r.last_error_code().as_deref()), (Some(4), Some("embed_model_unavailable")), "{:?}", r.lines);
+    assert_eq!(r.lines.len(), 1);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn embed_command_needs_protocol_one() {
+    let r = run(&["embed", "--protocol", "2", "--embed-model", NOMODEL, "--turns", "t.json"], vec![]);
+    assert_eq!((r.code, r.last_error_code().as_deref()), (Some(2), Some("version_mismatch")));
 }
 
 #[test]

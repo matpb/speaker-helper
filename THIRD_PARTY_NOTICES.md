@@ -64,7 +64,22 @@ The generated grapheme break table of NeMo-Speech.cpp (`src/common/grapheme_brea
 - Copyright (c) 2015-2024 The Khronos Group Inc.
 - License: MIT-style Khronos license, in `third_party/spirv-headers/LICENSE`.
 
+## sherpa-onnx
+
+- Source: [`k2-fsa/sherpa-onnx`](https://github.com/k2-fsa/sherpa-onnx), release v2.0.3, shared libraries without text to speech (`libsherpa-onnx-c-api.so`), fetched by `scripts/fetch-deps.sh` and loaded at run time only when voiceprints are asked for.
+- Copyright (c) Xiaomi Corporation and the sherpa-onnx contributors.
+- License: Apache License 2.0, in `third_party/sherpa-onnx/LICENSE` (same text as the Apache License 2.0 section below). The C header `third_party/sherpa-onnx/c-api.h` is vendored from the same release as the reference for the functions the helper calls.
+
+## ONNX Runtime
+
+- Source: [`microsoft/onnxruntime`](https://github.com/microsoft/onnxruntime), version 1.28.2, as `libonnxruntime.so` inside the sherpa-onnx archive above. It runs the voiceprint model on the CPU.
+- Copyright (c) Microsoft Corporation.
+- License: MIT, in `third_party/onnxruntime/LICENSE`.
+- Third-party notices of ONNX Runtime: `third_party/onnxruntime/ThirdPartyNotices.txt`. The archive carries no notices file, so this is the file of the ONNX Runtime 1.27.0 package (the nearest release at hand); check it against 1.28.2 before a release. Two typographic dashes in it are written as hyphens.
+
 ## Model weights
+
+The voiceprint model (TitaNet-large, English, 192-dimensional embeddings, ONNX export of NVIDIA NeMo's `titanet_large`) is not part of this repository. Credit: NVIDIA, "TitaNet: Neural Model for speaker representation with 1D Depth-wise separable convolutions and global context" (Koluguri, Park, Ginsburg, 2021). The weights are published by NVIDIA under the Creative Commons Attribution 4.0 International licence (CC-BY-4.0, https://creativecommons.org/licenses/by/4.0/); any copy of the weights keeps this attribution and notes that the ONNX file is a conversion of NVIDIA's checkpoint.
 
 The diarization model (Nemotron 3 Diarization, GGUF) is not part of this repository. It is published by NVIDIA under the OpenMDW-1.1 agreement; keep that agreement and its notices with any copy of the weights.
 

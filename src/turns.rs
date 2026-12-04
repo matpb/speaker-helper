@@ -54,14 +54,22 @@ impl Pieces {
     /// probs: frame-major rows for frames [first_frame, first_frame + rows).
     /// Returns the pieces finalised by these frames, sorted by (start, slot).
     pub fn push(&mut self, first_frame: i64, probs: &[f32]) -> Vec<Turn> {
+        self.push_masks(first_frame, probs).0
+    }
+
+    /// Like `push`, plus one bit mask per row: bit k is set when slot k is active in that frame
+    /// (open after the frame's hysteresis step). At most 32 slots.
+    pub fn push_masks(&mut self, first_frame: i64, probs: &[f32]) -> (Vec<Turn>, Vec<u32>) {
         let n = self.slots.len();
         if n == 0 || probs.is_empty() {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
         let rows = probs.len() / n;
         let mut out = Vec::new();
+        let mut masks = Vec::with_capacity(rows);
         for r in 0..rows {
             let f = first_frame + r as i64;
+            let mut mask = 0u32;
             for k in 0..n {
                 let p = probs[r * n + k];
                 if self.slots[k].open {
@@ -74,7 +82,11 @@ impl Pieces {
                     self.slots[k].open = true;
                     self.slots[k].piece_start = f;
                 }
+                if self.slots[k].open && k < 32 {
+                    mask |= 1 << k;
+                }
             }
+            masks.push(mask);
         }
         let end = first_frame + rows as i64;
         for k in 0..n {
@@ -84,7 +96,7 @@ impl Pieces {
                 self.piece(k, start, end, &mut out);
             }
         }
-        Self::sorted(out)
+        (Self::sorted(out), masks)
     }
 
     /// End of stream at total_frames: closes open spans.
@@ -99,6 +111,21 @@ impl Pieces {
         }
         Self::sorted(out)
     }
+}
+
+/// Joins adjacent pieces of one slot (a piece ending where the next one starts) into whole turns,
+/// sorted by (start, slot).
+pub fn join(turns: &[Turn]) -> Vec<Turn> {
+    let mut sorted = turns.to_vec();
+    sorted.sort_by(|a, b| a.slot.cmp(&b.slot).then(a.start.partial_cmp(&b.start).unwrap_or(std::cmp::Ordering::Equal)));
+    let mut out: Vec<Turn> = Vec::new();
+    for t in sorted {
+        match out.last_mut() {
+            Some(last) if last.slot == t.slot && (last.end - t.start).abs() < 1e-9 => last.end = t.end,
+            _ => out.push(t),
+        }
+    }
+    Pieces::sorted(out)
 }
 
 #[cfg(test)]
@@ -195,6 +222,20 @@ mod tests {
                 assert_eq!(joined, want, "case {case} slot {k}");
             }
         }
+    }
+
+    #[test]
+    fn masks_follow_the_same_hysteresis() {
+        let mut p = Pieces::new(2, 0.5, 0.5, 1.0);
+        let (_, masks) = p.push_masks(0, &[0.1, 0.9, 0.9, 0.9, 0.2, 0.9, 0.9, 0.1]);
+        assert_eq!(masks, vec![0b10, 0b11, 0b10, 0b01]);
+    }
+
+    #[test]
+    fn join_merges_adjacent_pieces_of_one_slot() {
+        let t = |slot, start, end| Turn { slot, start, end };
+        let joined = join(&[t(1, 0.0, 1.0), t(0, 0.5, 1.5), t(0, 1.5, 2.0), t(1, 1.0, 1.2), t(1, 1.3, 2.0)]);
+        assert_eq!(joined, vec![t(1, 0.0, 1.2), t(0, 0.5, 2.0), t(1, 1.3, 2.0)]);
     }
 
     #[test]

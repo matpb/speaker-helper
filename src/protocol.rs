@@ -167,6 +167,50 @@ pub fn turns_line(kind: &str, received_secs: f64, turns: &[Turn], extra: &str) -
     )
 }
 
+/// One voiceprint: slot, seconds of audio the vector used, 192 floats.
+pub struct Voiceprint {
+    pub slot: usize,
+    pub speech_secs: f64,
+    pub vector: Vec<f32>,
+}
+
+/// The `,"voiceprints":{...}` member (slot as string key), or an empty string for no entries.
+pub fn voiceprints_member(items: &[Voiceprint]) -> String {
+    if items.is_empty() {
+        return String::new();
+    }
+    let body: Vec<String> = items
+        .iter()
+        .map(|v| {
+            let nums: Vec<String> = v.vector.iter().map(|x| format!("{x:e}")).collect();
+            format!("\"{}\":{{\"speech_secs\":{},\"vector\":[{}]}}", v.slot, secs(v.speech_secs), nums.join(","))
+        })
+        .collect();
+    format!(",\"voiceprints\":{{{}}}", body.join(","))
+}
+
+/// The answer to a control frame when a voiceprint model is installed.
+pub fn control_state_line(received_secs: f64, embeddings: bool) -> String {
+    turns_line("step", received_secs, &[], &format!(",\"embeddings\":{embeddings}"))
+}
+
+/// Batch and embed result. `turns` is None for the embed command; `extra` is appended verbatim.
+pub fn result_line(duration: Option<f64>, speakers: Option<usize>, turns: Option<&[Turn]>, extra: &str) -> String {
+    let mut s = String::from("{\"type\":\"result\"");
+    if let Some(d) = duration {
+        s.push_str(&format!(",\"duration\":{}", secs(d)));
+    }
+    if let Some(n) = speakers {
+        s.push_str(&format!(",\"speakers\":{n}"));
+    }
+    if let Some(t) = turns {
+        s.push_str(&format!(",\"turns\":{}", turns_json(t)));
+    }
+    s.push_str(extra);
+    s.push('}');
+    s
+}
+
 pub fn control_reply_line(received_secs: f64) -> String {
     turns_line(
         "step",
@@ -259,6 +303,14 @@ mod tests {
         assert_eq!(
             error_line("protocol", "frame sample count 0 is not allowed"),
             "{\"type\":\"error\",\"code\":\"protocol\",\"message\":\"frame sample count 0 is not allowed\"}"
+        );
+        let vp = [Voiceprint { slot: 2, speech_secs: 10.0, vector: vec![0.5, -1.5e-3] }];
+        assert_eq!(voiceprints_member(&vp), ",\"voiceprints\":{\"2\":{\"speech_secs\":10.0,\"vector\":[5e-1,-1.5e-3]}}");
+        assert_eq!(voiceprints_member(&[]), "");
+        assert_eq!(control_state_line(1.0, true), "{\"type\":\"step\",\"received_secs\":1.0,\"turns\":[],\"embeddings\":true}");
+        assert_eq!(
+            result_line(Some(2.5), Some(1), Some(&t), ""),
+            "{\"type\":\"result\",\"duration\":2.5,\"speakers\":1,\"turns\":[{\"slot\":0,\"start\":3.74,\"end\":6.85}]}"
         );
         assert!(control_reply_line(1.0).contains("\"warning\":\"voiceprint_model_not_installed\""));
         for l in [control_reply_line(1.0), error_line("a", "q\"uote")] {

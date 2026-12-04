@@ -61,6 +61,31 @@ fn copy_libs(from: &Path, to: &Path) {
     }
 }
 
+const SHERPA_NAME: &str = "sherpa-onnx-v2.0.3-linux-x64-shared-no-tts-lib";
+
+/// Copies the cached sherpa-onnx and ONNX Runtime libraries next to the binary. Never downloads.
+fn copy_sherpa(lib_dir: &Path) {
+    println!("cargo:rerun-if-env-changed=SH_DEPS_DIR");
+    println!("cargo:rerun-if-env-changed=XDG_CACHE_HOME");
+    let base = env::var_os("SH_DEPS_DIR")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("XDG_CACHE_HOME").map(|c| PathBuf::from(c).join("speaker-helper")))
+        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/speaker-helper")))
+        .unwrap_or_else(|| panic!("no cache directory: set SH_DEPS_DIR, then run scripts/fetch-deps.sh"));
+    let from = base.join(SHERPA_NAME).join("lib");
+    fs::create_dir_all(lib_dir).unwrap();
+    for name in ["libsherpa-onnx-c-api.so", "libonnxruntime.so"] {
+        let src = from.join(name);
+        if !src.is_file() {
+            panic!("{} is missing: run scripts/fetch-deps.sh (cache directory {})", src.display(), base.display());
+        }
+        println!("cargo:rerun-if-changed={}", src.display());
+        let dest = lib_dir.join(name);
+        let _ = fs::remove_file(&dest);
+        fs::copy(&src, &dest).unwrap();
+    }
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=SH_NEMO_REBUILD");
@@ -101,6 +126,7 @@ fn main() {
     let bin = build.join("bin");
     let lib_dir = profile_dir.join("lib");
     copy_libs(&bin, &lib_dir);
+    copy_sherpa(&lib_dir);
 
     println!("cargo:rustc-link-arg-bins=-L{}", lib_dir.display());
     for lib in ["nemo_speech_asr_c", "ggml", "ggml-base"] {
