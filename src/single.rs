@@ -37,6 +37,7 @@ struct SlotState {
     first: Vec<f32>,
     reached: usize,
     cands: Vec<Cand>,
+    pool_version: u64,
 }
 
 pub struct Single {
@@ -151,7 +152,10 @@ impl Single {
             let len = stop_sample - start_sample;
             run.audio.truncate(len.min(CAP));
             self.slots[k].cands.push(Cand { start_sample, len, audio: run.audio });
-            self.prune(k);
+            let newest = self.slots[k].cands.len() - 1;
+            if self.prune(k, newest) {
+                self.slots[k].pool_version += 1;
+            }
         }
     }
 
@@ -172,7 +176,8 @@ impl Single {
         taken
     }
 
-    fn prune(&mut self, k: usize) {
+    /// Drops the candidates the pool does not use; true when candidate `newest` is among those kept.
+    fn prune(&mut self, k: usize, newest: usize) -> bool {
         let keep: std::collections::BTreeSet<usize> = Self::select(&self.slots[k].cands).into_iter().map(|(j, _)| j).collect();
         let mut i = 0;
         self.slots[k].cands.retain(|_| {
@@ -180,6 +185,18 @@ impl Single {
             i += 1;
             kept
         });
+        keep.contains(&newest)
+    }
+
+    /// Counter bumped whenever the selected pool changes.
+    pub fn pool_version(&self, slot: usize) -> u64 {
+        self.slots[slot].pool_version
+    }
+
+    /// Length in seconds of the slot's pool audio.
+    pub fn pool_secs(&self, slot: usize) -> f64 {
+        let total: usize = Self::select(&self.slots[slot].cands).iter().map(|&(_, t)| t).sum();
+        total as f64 / SAMPLE_RATE as f64
     }
 
     /// The slot's first 60 s of single-talker audio so far.
@@ -378,5 +395,26 @@ mod tests {
         s.finish();
         assert!(s.first_audio(0).is_empty() && s.pool(0).is_none());
         assert_eq!(s.pool(1).unwrap().len(), 30 * 160);
+    }
+
+    #[test]
+    fn pool_version_moves_only_when_the_selected_pool_changes() {
+        let mut s = Single::new(1);
+        let run = |s: &mut Single, len: usize| {
+            s.feed_audio(&vec![0.2; 160 * (len + 10)]);
+            let mut masks = vec![1u32; len];
+            masks.extend(vec![0u32; 10]);
+            let first = s.next_frame;
+            s.feed_frames(first, &masks);
+        };
+        assert_eq!(s.pool_version(0), 0);
+        run(&mut s, 6000);
+        assert_eq!(s.pool_version(0), 1);
+        run(&mut s, 6000);
+        assert_eq!(s.pool_version(0), 2);
+        let before = s.pool(0);
+        run(&mut s, 100);
+        assert_eq!(s.pool_version(0), 2, "a run too short for the full pool is pruned");
+        assert_eq!(s.pool(0), before);
     }
 }

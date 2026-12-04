@@ -86,6 +86,11 @@ fn lib_dir() -> Result<PathBuf, String> {
 impl Extractor {
     /// Loads ONNX Runtime and sherpa-onnx, then the TitaNet model, on CPU with one thread.
     pub fn load(model_path: &str) -> Result<Extractor, String> {
+        Self::load_with_threads(model_path, 1)
+    }
+
+    /// Like `load`, with `threads` ONNX Runtime intra-op threads.
+    pub fn load_with_threads(model_path: &str, threads: i32) -> Result<Extractor, String> {
         let dir = lib_dir()?;
         open(&dir.join(format!("libonnxruntime.{DYLIB_EXT}")).to_string_lossy())?;
         let lib = open(&dir.join(format!("libsherpa-onnx-c-api.{DYLIB_EXT}")).to_string_lossy())?;
@@ -102,7 +107,7 @@ impl Extractor {
         };
         let model = CString::new(model_path).map_err(|_| "model path holds a NUL byte".to_string())?;
         let provider = CString::new("cpu").unwrap();
-        let cfg = ExtractorConfig { model: model.as_ptr(), num_threads: 1, debug: 0, provider: provider.as_ptr() };
+        let cfg = ExtractorConfig { model: model.as_ptr(), num_threads: threads.max(1), debug: 0, provider: provider.as_ptr() };
         let ptr = unsafe { create(&cfg) };
         if ptr.is_null() {
             return Err(format!("cannot load the voiceprint model {model_path}"));

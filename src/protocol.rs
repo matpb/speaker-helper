@@ -168,6 +168,7 @@ pub fn turns_line(kind: &str, received_secs: f64, turns: &[Turn], extra: &str) -
 }
 
 /// One voiceprint: slot, seconds of audio the vector used, 192 floats.
+#[derive(Clone)]
 pub struct Voiceprint {
     pub slot: usize,
     pub speech_secs: f64,

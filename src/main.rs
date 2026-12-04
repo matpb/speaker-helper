@@ -307,17 +307,44 @@ struct Voices {
     embedder: Option<Embedder>,
     on: bool,
     pending: Vec<VecDeque<Voiceprint>>,
+    pools: Vec<PoolState>,
 }
+
+/// Background pool vector bookkeeping of one slot.
+#[derive(Default)]
+struct PoolState {
+    /// Pool version and received samples of the last queued job.
+    queued: Option<(u64, u64)>,
+    /// Latest finished pool vector with the version of its audio.
+    kept: Option<(u64, Voiceprint)>,
+}
+
+/// Received audio between two background pool jobs of one slot.
+const POOL_INTERVAL_SAMPLES: u64 = 30 * SAMPLE_RATE as u64;
+/// Pool length that justifies the first background job of a slot.
+const POOL_FIRST_SECS: f64 = 5.0;
+/// Extractors at most, shared by background pool jobs and the recomputation at final.
+const FINAL_THREADS: usize = 4;
+/// ONNX Runtime threads of each extractor; one thread per extractor does not meet the final deadline.
+const ONNX_THREADS: i32 = 4;
+/// Queued pool jobs that make the embedder add a worker.
+const POOL_BACKLOG: usize = 2;
 
 impl Voices {
     fn new(model: Option<String>, n_slots: usize) -> Self {
-        Voices { model, embedder: None, on: false, pending: (0..n_slots).map(|_| VecDeque::new()).collect() }
+        Voices {
+            model,
+            embedder: None,
+            on: false,
+            pending: (0..n_slots).map(|_| VecDeque::new()).collect(),
+            pools: (0..n_slots).map(|_| PoolState::default()).collect(),
+        }
     }
 
     fn try_load(&mut self) -> Result<(), String> {
         if self.embedder.is_none() {
             let path = self.model.clone().expect("embed model is set");
-            self.embedder = Some(Embedder::start(Extractor::load(&path)?));
+            self.embedder = Some(Embedder::start(Extractor::load_with_threads(&path, ONNX_THREADS)?));
         }
         Ok(())
     }
@@ -349,6 +376,7 @@ impl Voices {
             return Ok(());
         }
         self.on = true;
+        self.pools.iter_mut().for_each(|p| *p = PoolState::default());
         if let Some(e) = self.embedder.as_mut() {
             e.new_epoch();
         }
@@ -366,20 +394,112 @@ impl Voices {
             e.new_epoch();
         }
         self.pending.iter_mut().for_each(VecDeque::clear);
+        self.pools.iter_mut().for_each(|p| *p = PoolState::default());
     }
 
     /// Moves finished vectors to the per-slot queues, then takes at most one per slot for the next line.
     fn next_line(&mut self) -> Vec<Voiceprint> {
         if let Some(e) = self.embedder.as_mut() {
             for d in e.drain() {
-                if self.on {
-                    if let Some(vector) = d.vector {
-                        self.pending[d.slot].push_back(Voiceprint { slot: d.slot, speech_secs: d.speech_secs, vector });
-                    }
+                if !self.on {
+                    continue;
+                }
+                let Some(vector) = d.vector else { continue };
+                let vp = Voiceprint { slot: d.slot, speech_secs: d.speech_secs, vector };
+                match d.kind {
+                    embed::Kind::Checkpoint(_) => self.pending[d.slot].push_back(vp),
+                    embed::Kind::Pool(version) => self.keep_pool(version, vp),
                 }
             }
         }
         self.pending.iter_mut().filter_map(VecDeque::pop_front).collect()
+    }
+
+    fn keep_pool(&mut self, version: u64, vp: Voiceprint) {
+        let st = &mut self.pools[vp.slot];
+        if st.kept.as_ref().map_or(true, |(v, _)| *v <= version) {
+            st.kept = Some((version, vp));
+        }
+    }
+
+    /// Queues a background pool job for each slot whose pool changed, at most once per 30 s of received audio.
+    fn queue_pools(&mut self, single: &Single, received: u64) {
+        if !self.on {
+            return;
+        }
+        let Some(e) = self.embedder.as_mut() else { return };
+        for slot in 0..single.n_slots() {
+            let version = single.pool_version(slot);
+            let st = &mut self.pools[slot];
+            let due = match st.queued {
+                None => single.pool_secs(slot) >= POOL_FIRST_SECS,
+                Some((v, at)) => v != version && received.saturating_sub(at) >= POOL_INTERVAL_SAMPLES,
+            };
+            if due {
+                if let Some(audio) = single.pool(slot) {
+                    st.queued = Some((version, received));
+                    e.submit(embed::Job { slot, kind: embed::Kind::Pool(version), audio });
+                }
+            }
+        }
+        if e.queued_pools() >= POOL_BACKLOG && e.workers() < FINAL_THREADS {
+            e.add_worker(self.model.clone().expect("embed model is set"), ONNX_THREADS);
+        }
+    }
+
+    /// Final pool vectors: kept ones whose version is current, the rest computed on up to 4 extractors.
+    /// Queued jobs are dropped; a running pool job of the current version is waited for.
+    fn final_pool_vectors(&mut self, single: &Single) -> Vec<Voiceprint> {
+        if !self.on {
+            return Vec::new();
+        }
+        let model = self.model.clone().expect("embed model is set");
+        let Some(e) = self.embedder.as_mut() else { return Vec::new() };
+        let running = e.cancel_queued();
+        for d in e.drain_all() {
+            if let (Some(vector), embed::Kind::Pool(v)) = (d.vector, d.kind) {
+                let vp = Voiceprint { slot: d.slot, speech_secs: d.speech_secs, vector };
+                let st = &mut self.pools[d.slot];
+                if st.kept.as_ref().map_or(true, |(kv, _)| *kv <= v) {
+                    st.kept = Some((v, vp));
+                }
+            }
+        }
+        let mut out: Vec<Voiceprint> = Vec::new();
+        let mut want: Vec<(usize, u64)> = Vec::new();
+        let mut todo = 0usize;
+        for slot in 0..single.n_slots() {
+            let version = single.pool_version(slot);
+            let Some(audio) = single.pool(slot) else { continue };
+            match &self.pools[slot].kept {
+                Some((v, vp)) if *v == version => out.push(vp.clone()),
+                _ if running.contains(&(slot, embed::Kind::Pool(version))) => want.push((slot, version)),
+                _ => {
+                    e.submit(embed::Job { slot, kind: embed::Kind::Pool(version), audio });
+                    want.push((slot, version));
+                    todo += 1;
+                }
+            }
+        }
+        let reused = out.len();
+        let idle = e.workers().saturating_sub(running.len());
+        for _ in 0..todo.saturating_sub(idle).min(FINAL_THREADS.saturating_sub(e.workers())) {
+            e.add_worker(model.clone(), ONNX_THREADS);
+        }
+        while !want.is_empty() {
+            let Some(d) = e.recv_one() else { break };
+            if let embed::Kind::Pool(v) = d.kind {
+                if let Some(i) = want.iter().position(|&(s, wv)| s == d.slot && wv == v) {
+                    want.swap_remove(i);
+                    if let Some(vector) = d.vector {
+                        out.push(Voiceprint { slot: d.slot, speech_secs: d.speech_secs, vector });
+                    }
+                }
+            }
+        }
+        out.sort_by_key(|v| v.slot);
+        eprintln!("speaker-helper: final pool vectors reused={reused} recomputed={todo}");
+        out
     }
 
     /// One pool vector per slot, waiting for the embedding thread. Checkpoints still pending are dropped.
@@ -391,7 +511,7 @@ impl Voices {
         e.new_epoch();
         for slot in 0..single.n_slots() {
             if let Some(audio) = single.pool(slot) {
-                e.submit(embed::Job { slot, kind: embed::Kind::Pool, audio });
+                e.submit(embed::Job { slot, kind: embed::Kind::Pool(0), audio });
             }
         }
         let mut out: Vec<Voiceprint> = e
@@ -699,6 +819,7 @@ fn main() {
                     s.feed_audio(&samples);
                     let reached = s.feed_frames(first, &masks);
                     voices.on_reached(s, &reached);
+                    voices.queue_pools(s, total_samples);
                 }
                 let extra = protocol::voiceprints_member(&voices.next_line());
                 emit(&protocol::turns_line("step", received(total_samples), &turns, &extra));
@@ -744,7 +865,7 @@ fn main() {
     if let Some(s) = single.as_mut() {
         s.feed_frames(first, &masks);
         s.finish();
-        extra = protocol::voiceprints_member(&voices.pool_vectors(s));
+        extra = protocol::voiceprints_member(&voices.final_pool_vectors(s));
     }
     emit(&protocol::turns_line("final", received(total_samples), &turns, &extra));
     drop(engine);

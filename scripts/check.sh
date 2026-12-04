@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Proves done statements 1 to 15. Needs SH_MODEL, SH_EMBED_MODEL, SH_AMI_DIR, SH_REF_DIR, SH_OFFLINE_REF_DIR,
+# Proves done statements 1 to 15 and 19. Needs SH_MODEL, SH_EMBED_MODEL, SH_AMI_DIR, SH_REF_DIR, SH_OFFLINE_REF_DIR,
 # SH_IDENT_NPZ and SH_REF_PYTHON; exits non-zero on any FAIL.
 set -u
 cd "$(dirname "$0")/.."
@@ -118,6 +118,10 @@ grep -q "$PIN" scripts/fetch-deps.sh || bad="$bad pin-missing-in-fetch-deps"
 grep -q 'sherpa-onnx' THIRD_PARTY_NOTICES.md && grep -q 'ONNX Runtime' THIRD_PARTY_NOTICES.md && grep -q 'TitaNet' THIRD_PARTY_NOTICES.md || bad="$bad notices"
 if [ -z "$bad" ]; then rc=0; else rc=1; fi
 report 15 "$(verdict $rc)" "archive sha256 ${have:-missing} equals the pin; build.rs download words=$dl; notices cover sherpa-onnx, ONNX Runtime, TitaNet${bad:+ ($bad )}"
+
+# 19: final arrives within 2 s of stdin close with the reference pool vectors
+run_tests latency --test final_latency; rc=$?
+report 19 "$(verdict $rc)" "final latency at 20x real time (limit 2.0 s): $(grep -o 'FINAL_LATENCY.*' "$LOG/latency.log" | tr '\n' ';')"
 
 echo "logs: $LOG"
 [ "$FAILS" -eq 0 ]
