@@ -84,6 +84,13 @@ fn unloadable_voiceprint_model_exits_four() {
     let mut args = base_args(m.to_str().unwrap());
     let n = args.iter().position(|a| *a == "--embeddings").unwrap();
     args[n + 1] = "true";
+    if !has_gpu() {
+        // Streaming needs a GPU; the offline preset on the CPU loads the voiceprint model at the same point.
+        let p = args.iter().position(|a| *a == "--preset").unwrap();
+        args[p + 1] = "offline";
+        let d = args.iter().position(|a| *a == "--device").unwrap();
+        args[d + 1] = "cpu";
+    }
     args.extend(["--embed-model", path.to_str().unwrap()]);
     let r = expect(&args, vec![], 4, "embed_model_unavailable");
     assert_eq!(r.lines.len(), 1, "no hello before the load: {:?}", r.lines);
@@ -160,25 +167,26 @@ fn admission_refused_exits_three() {
     assert_eq!(r.lines.len(), 1);
 }
 
+/// Streaming on a GPU where there is one, else the offline preset on the CPU: both load the model the same way.
+fn model_args<'a>(model: &'a str) -> Vec<&'a str> {
+    if has_gpu() {
+        vec!["--protocol", "1", "--diar-model", model, "--device", "auto"]
+    } else {
+        vec!["--protocol", "1", "--diar-model", model, "--preset", "offline", "--device", "cpu"]
+    }
+}
+
 #[test]
 fn missing_model_exits_four() {
-    if !has_gpu() {
-        println!("skipped: no discrete GPU");
-        return;
-    }
-    let r = expect(&["--protocol", "1", "--diar-model", NOMODEL, "--device", "auto"], vec![], 4, "model_unavailable");
+    let r = expect(&model_args(NOMODEL), vec![], 4, "model_unavailable");
     assert_eq!(r.lines.len(), 1);
 }
 
 #[test]
 fn unloadable_model_exits_four() {
-    if !has_gpu() {
-        println!("skipped: no discrete GPU");
-        return;
-    }
     let path = std::env::temp_dir().join(format!("sh-junk-{}.gguf", std::process::id()));
     std::fs::write(&path, b"this is not a gguf file").unwrap();
-    let r = expect(&["--protocol", "1", "--diar-model", path.to_str().unwrap(), "--device", "auto"], vec![], 4, "model_unavailable");
+    let r = expect(&model_args(path.to_str().unwrap()), vec![], 4, "model_unavailable");
     assert_eq!(r.lines.len(), 1);
     let _ = std::fs::remove_file(path);
 }
@@ -192,18 +200,30 @@ fn after_hello(model: &str, stdin: Vec<u8>, message_part: &str) {
 #[test]
 fn zero_sample_count() {
     let Some(m) = need("SH_MODEL") else { return };
+    if !has_gpu() {
+        println!("skipped: streaming needs a GPU");
+        return;
+    }
     after_hello(m.to_str().unwrap(), 0u32.to_le_bytes().to_vec(), "frame sample count 0");
 }
 
 #[test]
 fn count_above_the_limit() {
     let Some(m) = need("SH_MODEL") else { return };
+    if !has_gpu() {
+        println!("skipped: streaming needs a GPU");
+        return;
+    }
     after_hello(m.to_str().unwrap(), 160_001u32.to_le_bytes().to_vec(), "160001");
 }
 
 #[test]
 fn frame_cut_short_by_eof() {
     let Some(m) = need("SH_MODEL") else { return };
+    if !has_gpu() {
+        println!("skipped: streaming needs a GPU");
+        return;
+    }
     let mut b = 1000u32.to_le_bytes().to_vec();
     b.extend(vec![0u8; 1000]);
     after_hello(m.to_str().unwrap(), b, "ended inside a frame");
@@ -212,6 +232,10 @@ fn frame_cut_short_by_eof() {
 #[test]
 fn bad_control_frame() {
     let Some(m) = need("SH_MODEL") else { return };
+    if !has_gpu() {
+        println!("skipped: streaming needs a GPU");
+        return;
+    }
     let mut b = 0xFFFF_FFFFu32.to_le_bytes().to_vec();
     let body = br#"{"embeddings":true,"x":1}"#;
     b.extend((body.len() as u32).to_le_bytes());
@@ -222,6 +246,10 @@ fn bad_control_frame() {
 #[test]
 fn control_frame_without_voiceprint_model_is_answered() {
     let Some(m) = need("SH_MODEL") else { return };
+    if !has_gpu() {
+        println!("skipped: streaming needs a GPU");
+        return;
+    }
     let mut b = 0xFFFF_FFFFu32.to_le_bytes().to_vec();
     let body = br#"{"embeddings":true}"#;
     b.extend((body.len() as u32).to_le_bytes());

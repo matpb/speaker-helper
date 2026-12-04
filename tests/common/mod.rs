@@ -9,6 +9,11 @@ use std::time::{Duration, Instant};
 pub const BIN: &str = env!("CARGO_BIN_EXE_speaker-helper");
 pub const FRAME: usize = 160_000;
 
+/// The helper under test: `SH_BIN` when set (a binary built elsewhere, run on another machine), else this build's.
+pub fn bin() -> String {
+    std::env::var("SH_BIN").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| BIN.to_string())
+}
+
 pub fn env_path(name: &str) -> Option<PathBuf> {
     std::env::var_os(name).map(PathBuf::from).filter(|p| !p.as_os_str().is_empty())
 }
@@ -67,7 +72,7 @@ impl Run {
 /// Runs the binary to completion with `stdin` bytes, then EOF.
 pub fn run(args: &[&str], stdin: Vec<u8>) -> Run {
     let t0 = Instant::now();
-    let mut child = Command::new(BIN)
+    let mut child = Command::new(bin())
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -103,7 +108,7 @@ pub struct Live {
 }
 
 pub fn spawn_live(args: &[&str]) -> Live {
-    let mut child = Command::new(BIN)
+    let mut child = Command::new(bin())
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

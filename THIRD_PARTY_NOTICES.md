@@ -64,6 +64,10 @@ The generated grapheme break table of NeMo-Speech.cpp (`src/common/grapheme_brea
 - Copyright (c) 2015-2024 The Khronos Group Inc.
 - License: MIT-style Khronos license, in `third_party/spirv-headers/LICENSE`.
 
+## Vulkan-Headers
+
+The Windows build compiles ggml's Vulkan backend against the Khronos Vulkan-Headers (pinned tag, Apache-2.0 or MIT) and an import library generated from a list of exported function names. Neither the headers nor a Vulkan loader are distributed.
+
 ## sherpa-onnx
 
 - Source: [`k2-fsa/sherpa-onnx`](https://github.com/k2-fsa/sherpa-onnx), release v2.0.3, shared libraries without text to speech (`libsherpa-onnx-c-api.so`), fetched by `scripts/fetch-deps.sh` and loaded at run time only when voiceprints are asked for.

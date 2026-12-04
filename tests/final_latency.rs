@@ -14,7 +14,7 @@ fn measure(id: &str, model: &str, embed: &str, samples: &[f32]) -> (f64, usize, 
     let n = args.iter().position(|a| *a == "--embeddings").unwrap();
     args[n + 1] = "true";
     args.extend(["--embed-model", embed]);
-    let mut child = Command::new(BIN).args(&args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn");
+    let mut child = Command::new(bin()).args(&args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn");
     let mut stdin = child.stdin.take().unwrap();
     let out = child.stdout.take().unwrap();
     let err = child.stderr.take().unwrap();

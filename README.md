@@ -27,6 +27,10 @@ cargo build --release
 
 NeMo-Speech.cpp links a static SentencePiece that it looks for under its `.deps/` directory (`scripts/build_sentencepiece_static.sh` in the submodule builds it). The build compiles the library with CMake into `target/nemo-build/`, with the Vulkan backend on and everything the helper does not use off (flashlight and KenLM, text to speech, CLI, microphone capture, HTTP and gRPC servers, translation, speech LLM, full duplex, text normalization). The shared libraries are copied to `target/<profile>/lib/` and the binary finds them through an `$ORIGIN/lib` rpath, so ship `lib/` next to the binary. The exact configure command is written to `target/nemo-build/configure-command.txt`.
 
+### Windows (cross build from Linux)
+
+`scripts/build-windows.sh` builds `target/x86_64-pc-windows-msvc/release/speaker-helper.exe` with cargo-xwin (clang-cl, lld-link, static CRT), the pinned Vulkan-Headers and the sherpa-onnx `win-x64-shared-MT-Release-no-tts` archive (both fetched by `scripts/fetch-deps.sh windows`). NeMo-Speech.cpp and ggml are linked into the exe, so beside it sit only `onnxruntime.dll`, `onnxruntime_providers_shared.dll` and `sherpa-onnx-c-api.dll`, loaded the first time voiceprints are needed. `vulkan-1.dll` is delay loaded: without a Vulkan driver the helper still starts and runs on the CPU. On Windows the helper is for speakers and names after a meeting: `--preset offline` (CPU or GPU) and `embed`; `--preset streaming` on the CPU is refused as everywhere. `scripts/check-windows.sh` runs the proof on a Windows machine over ssh (`SH_WIN_HOST`).
+
 Voiceprints, the offline preset and the `embed` command are described in [docs/protocol.md](docs/protocol.md):
 
 ```

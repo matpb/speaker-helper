@@ -33,8 +33,108 @@ fn emit(line: &str) {
 fn fail(code: &str, message: &str, exit: i32) -> ! {
     emit(&protocol::error_line(code, message));
     eprintln!("speaker-helper: {code}: {message}");
-    // _exit skips static destructors: ggml's Metal device asserts at exit while a model is still loaded.
-    unsafe { libc::_exit(exit) }
+    hard_exit(exit)
+}
+
+/// Leaves without static destructors: ggml's Metal device asserts at exit while a model is still loaded.
+#[cfg(unix)]
+fn hard_exit(code: i32) -> ! {
+    unsafe { libc::_exit(code) }
+}
+
+/// TerminateProcess on self skips DLL detach handlers, which ExitProcess would run. Output is already flushed.
+#[cfg(windows)]
+fn hard_exit(code: i32) -> ! {
+    unsafe {
+        win::TerminateProcess(win::GetCurrentProcess(), code as u32);
+    }
+    std::process::exit(code)
+}
+
+/// vulkan-1.dll is delay loaded. Without it (no GPU driver installed) the first Vulkan call lands on a stub that answers
+/// VK_ERROR_INCOMPATIBLE_DRIVER, so ggml reports no Vulkan device and the CPU path still runs.
+#[cfg(windows)]
+mod vulkan_fallback {
+    use std::ffi::{c_void, CStr};
+    use std::os::raw::c_char;
+
+    #[repr(C)]
+    pub struct DelayLoadInfo {
+        cb: u32,
+        pidd: *const c_void,
+        ppfn: *mut *const c_void,
+        sz_dll: *const c_char,
+        by_name: i32,
+        sz_proc_name: *const c_char,
+    }
+
+    const DLI_FAIL_LOAD_LIB: u32 = 3;
+    const DLI_FAIL_GET_PROC: u32 = 4;
+    const VK_ERROR_INCOMPATIBLE_DRIVER: i32 = -9;
+
+    extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+    }
+
+    extern "system" fn incompatible_driver() -> i32 {
+        VK_ERROR_INCOMPATIBLE_DRIVER
+    }
+
+    /// Stands for vkGetInstanceProcAddr and vkGetDeviceProcAddr: every function it hands out is the stub above.
+    extern "system" fn proc_addr(_handle: *mut c_void, _name: *const c_char) -> *const c_void {
+        incompatible_driver as usize as *const c_void
+    }
+
+    unsafe extern "system" fn hook(event: u32, info: *const DelayLoadInfo) -> isize {
+        let is_vulkan = !info.is_null() && CStr::from_ptr((*info).sz_dll).to_bytes().eq_ignore_ascii_case(b"vulkan-1.dll");
+        match event {
+            // Any valid module lets the helper go on to look the functions up, which then fail into the stub.
+            DLI_FAIL_LOAD_LIB if is_vulkan => GetModuleHandleW(std::ptr::null()) as isize,
+            DLI_FAIL_GET_PROC if is_vulkan => {
+                let name = if (*info).by_name != 0 && !(*info).sz_proc_name.is_null() { CStr::from_ptr((*info).sz_proc_name).to_bytes() } else { b"" };
+                if name.ends_with(b"ProcAddr") {
+                    proc_addr as usize as isize
+                } else {
+                    incompatible_driver as usize as isize
+                }
+            }
+            _ => 0,
+        }
+    }
+
+    type Hook = unsafe extern "system" fn(u32, *const DelayLoadInfo) -> isize;
+
+    #[no_mangle]
+    #[used]
+    pub static __pfnDliFailureHook2: Hook = hook;
+}
+
+#[cfg(windows)]
+mod win {
+    use std::os::raw::c_void;
+    pub const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x4000;
+
+    #[repr(C)]
+    pub struct ProcessMemoryCounters {
+        pub cb: u32,
+        pub page_fault_count: u32,
+        pub peak_working_set_size: usize,
+        pub working_set_size: usize,
+        pub quota_peak_paged_pool_usage: usize,
+        pub quota_paged_pool_usage: usize,
+        pub quota_peak_non_paged_pool_usage: usize,
+        pub quota_non_paged_pool_usage: usize,
+        pub pagefile_usage: usize,
+        pub peak_pagefile_usage: usize,
+    }
+
+    extern "system" {
+        pub fn GetCurrentProcess() -> *mut c_void;
+        pub fn TerminateProcess(process: *mut c_void, code: u32) -> i32;
+        pub fn SetPriorityClass(process: *mut c_void, class: u32) -> i32;
+        #[link_name = "K32GetProcessMemoryInfo"]
+        pub fn GetProcessMemoryInfo(process: *mut c_void, counters: *mut ProcessMemoryCounters, cb: u32) -> i32;
+    }
 }
 
 struct Args {
@@ -123,7 +223,16 @@ fn parse_args(argv: Vec<String>, embed_cmd: bool) -> Args {
     a
 }
 
+/// Windows: below-normal priority class; stdin EOF ends the helper.
+#[cfg(windows)]
+fn set_up_process() {
+    unsafe {
+        win::SetPriorityClass(win::GetCurrentProcess(), win::BELOW_NORMAL_PRIORITY_CLASS);
+    }
+}
+
 /// Linux: die with the parent (PR_SET_PDEATHSIG), nice 19, SCHED_BATCH. Elsewhere only nice 19; stdin EOF ends the helper.
+#[cfg(unix)]
 fn set_up_process() {
     unsafe {
         #[cfg(target_os = "linux")]
@@ -204,6 +313,20 @@ fn rss_mib() -> u64 {
         })
         .map(|kb| kb / 1024)
         .unwrap_or(0)
+}
+
+/// Working set size of this process.
+#[cfg(windows)]
+fn rss_mib() -> u64 {
+    unsafe {
+        let mut c: win::ProcessMemoryCounters = std::mem::zeroed();
+        c.cb = std::mem::size_of::<win::ProcessMemoryCounters>() as u32;
+        if win::GetProcessMemoryInfo(win::GetCurrentProcess(), &mut c, c.cb) != 0 {
+            (c.working_set_size / (1024 * 1024)) as u64
+        } else {
+            0
+        }
+    }
 }
 
 /// Resident size from the Mach task info.

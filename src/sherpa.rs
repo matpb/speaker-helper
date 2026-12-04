@@ -1,6 +1,6 @@
 //! sherpa-onnx's speaker embedding extractor through its C API, loaded with dlopen on first use.
 //! Nothing here links ONNX Runtime at build time, so a run without voiceprints never maps it.
-use std::ffi::{c_void, CStr, CString};
+use std::ffi::{c_void, CString};
 use std::os::raw::{c_char, c_int};
 use std::path::PathBuf;
 
@@ -45,42 +45,99 @@ unsafe impl Send for Extractor {}
 
 #[cfg(target_os = "macos")]
 const DYLIB_EXT: &str = "dylib";
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 const DYLIB_EXT: &str = "so";
 
-fn dl_error() -> String {
-    let e = unsafe { libc::dlerror() };
-    if e.is_null() {
-        "unknown dlopen error".into()
-    } else {
-        unsafe { CStr::from_ptr(e) }.to_string_lossy().into_owned()
+#[cfg(unix)]
+mod dl {
+    use std::ffi::{c_void, CStr, CString};
+
+    fn dl_error() -> String {
+        let e = unsafe { libc::dlerror() };
+        if e.is_null() {
+            "unknown dlopen error".into()
+        } else {
+            unsafe { CStr::from_ptr(e) }.to_string_lossy().into_owned()
+        }
+    }
+
+    pub fn open(path: &str) -> Result<*mut c_void, String> {
+        let c = CString::new(path).map_err(|_| "library path holds a NUL byte".to_string())?;
+        let h = unsafe { libc::dlopen(c.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+        if h.is_null() {
+            Err(format!("cannot load {path}: {}", dl_error()))
+        } else {
+            Ok(h)
+        }
+    }
+
+    pub fn symbol(lib: *mut c_void, name: &str) -> Result<*mut c_void, String> {
+        let c = CString::new(name).unwrap();
+        let p = unsafe { libc::dlsym(lib, c.as_ptr()) };
+        if p.is_null() {
+            Err(format!("symbol {name} not found: {}", dl_error()))
+        } else {
+            Ok(p)
+        }
     }
 }
 
-fn open(path: &str) -> Result<*mut c_void, String> {
-    let c = CString::new(path).map_err(|_| "library path holds a NUL byte".to_string())?;
-    let h = unsafe { libc::dlopen(c.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-    if h.is_null() {
-        Err(format!("cannot load {path}: {}", dl_error()))
-    } else {
-        Ok(h)
+#[cfg(windows)]
+mod dl {
+    use std::ffi::{c_void, CString, OsStr};
+    use std::os::windows::ffi::OsStrExt;
+
+    const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x8;
+
+    extern "system" {
+        fn LoadLibraryExW(name: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+        fn GetLastError() -> u32;
+    }
+
+    /// Loads by absolute path; the altered search path lets the library find its own dependencies beside it.
+    pub fn open(path: &str) -> Result<*mut c_void, String> {
+        let wide: Vec<u16> = OsStr::new(path).encode_wide().chain(Some(0)).collect();
+        let h = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
+        if h.is_null() {
+            Err(format!("cannot load {path}: error {}", unsafe { GetLastError() }))
+        } else {
+            Ok(h)
+        }
+    }
+
+    pub fn symbol(lib: *mut c_void, name: &str) -> Result<*mut c_void, String> {
+        let c = CString::new(name).unwrap();
+        let p = unsafe { GetProcAddress(lib, c.as_ptr() as *const u8) };
+        if p.is_null() {
+            Err(format!("symbol {name} not found: error {}", unsafe { GetLastError() }))
+        } else {
+            Ok(p)
+        }
     }
 }
+
+use dl::open;
 
 fn sym<T: Copy>(lib: *mut c_void, name: &str) -> Result<T, String> {
-    let c = CString::new(name).unwrap();
-    let p = unsafe { libc::dlsym(lib, c.as_ptr()) };
-    if p.is_null() {
-        return Err(format!("symbol {name} not found: {}", dl_error()));
-    }
+    let p = dl::symbol(lib, name)?;
     assert_eq!(std::mem::size_of::<T>(), std::mem::size_of::<*mut c_void>());
     Ok(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&p) })
 }
 
-/// The directory holding the shared libraries: `lib/` next to the executable.
+/// The directory holding the shared libraries: `lib/` next to the executable, or the executable's own directory on Windows.
 fn lib_dir() -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| format!("cannot find the executable: {e}"))?;
-    Ok(exe.parent().map(|p| p.join("lib")).unwrap_or_else(|| PathBuf::from("lib")))
+    let dir = exe.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    Ok(if cfg!(windows) { dir } else { dir.join("lib") })
+}
+
+/// File names of ONNX Runtime and the sherpa-onnx C API on this platform.
+fn lib_names() -> (String, String) {
+    #[cfg(windows)]
+    return ("onnxruntime.dll".to_string(), "sherpa-onnx-c-api.dll".to_string());
+    #[cfg(not(windows))]
+    return (format!("libonnxruntime.{DYLIB_EXT}"), format!("libsherpa-onnx-c-api.{DYLIB_EXT}"));
 }
 
 impl Extractor {
@@ -92,8 +149,9 @@ impl Extractor {
     /// Like `load`, with `threads` ONNX Runtime intra-op threads.
     pub fn load_with_threads(model_path: &str, threads: i32) -> Result<Extractor, String> {
         let dir = lib_dir()?;
-        open(&dir.join(format!("libonnxruntime.{DYLIB_EXT}")).to_string_lossy())?;
-        let lib = open(&dir.join(format!("libsherpa-onnx-c-api.{DYLIB_EXT}")).to_string_lossy())?;
+        let (onnx, sherpa) = lib_names();
+        open(&dir.join(onnx).to_string_lossy())?;
+        let lib = open(&dir.join(sherpa).to_string_lossy())?;
         let create: CreateFn = sym(lib, "SherpaOnnxCreateSpeakerEmbeddingExtractor")?;
         let api = Api {
             destroy: sym(lib, "SherpaOnnxDestroySpeakerEmbeddingExtractor")?,
