@@ -5,9 +5,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Flags of the Vulkan backend (Linux, Windows) or the Metal backend (macOS), then the flags shared by all.
-const VULKAN_FLAGS: &[&str] = &["-DGGML_VULKAN=ON"];
+/// Baseline CPU (AVX2 on x86_64), never the build machine's; ggml threads on its own pool, so no libgomp.
+const VULKAN_FLAGS: &[&str] = &["-DGGML_VULKAN=ON", "-DGGML_NATIVE=OFF", "-DGGML_OPENMP=OFF"];
 const METAL_FLAGS: &[&str] = &[
     "-DGGML_METAL=ON",
+    "-DGGML_NATIVE=OFF",
     "-DGGML_METAL_EMBED_LIBRARY=ON",
     "-DGGML_VULKAN=OFF",
     "-DNEMO_SPEECH_GGML_PATCHED=OFF",
