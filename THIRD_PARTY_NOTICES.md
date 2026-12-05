@@ -79,7 +79,7 @@ The Windows build compiles ggml's Vulkan backend against the Khronos Vulkan-Head
 - Source: [`microsoft/onnxruntime`](https://github.com/microsoft/onnxruntime), version 1.28.2, as `libonnxruntime.so` inside the sherpa-onnx archive above. It runs the voiceprint model on the CPU.
 - Copyright (c) Microsoft Corporation.
 - License: MIT, in `third_party/onnxruntime/LICENSE`.
-- Third-party notices of ONNX Runtime: `third_party/onnxruntime/ThirdPartyNotices.txt`. The archive carries no notices file, so this is the file of the ONNX Runtime 1.27.0 package (the nearest release at hand); check it against 1.28.2 before a release. Two typographic dashes in it are written as hyphens.
+- Third-party notices of ONNX Runtime: `third_party/onnxruntime/ThirdPartyNotices.txt`. The archive carries no notices file, and 1.28.2 has no published package, so this is the file of the ONNX Runtime 1.28.0 package, the newest published one (identical to 1.27.0's). Two typographic dashes in it are written as hyphens.
 
 ## Model weights
 
